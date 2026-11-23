@@ -40,43 +40,50 @@ All apps follow a consistent design philosophy, share cookie-based authenticatio
 
 ## 💸 Personal Budget Trackers (`BudgetHexz.py` / `ToobszBudget.py`)
 
-Two personalized budget apps — identical features, separate Notion backends and credentials.
+Two personalized budget apps with separate Notion backends and credentials. Both share the same allocation plan; **`BudgetHexz.py` has the revamped analytics layout** described below (`ToobszBudget.py` still uses the previous tab layout).
 
-### Add Transaction
-
-* Track **Expense**, **Income**, and **Savings Debit** entries
-* Category-based financial organization (incl. **Rent**, Bills & Utilities, Food, Transport, Shopping, Investments…)
-* PKT timezone-aware (Asia/Karachi) date & time capture
-* Preview before saving
-
-### 🎯 Budget Allocation Stats
-
-Track how your monthly salary is split across **four budget buckets**:
+### Budget buckets (both trackers)
 
 | Bucket | Share | What counts |
 | ------ | ----- | ----------- |
-| 🏠 Bills & Rent | **55%** | Rent, Bills & Utilities |
-| 🛒 Daily Life | **25%** | Food, Transport, Shopping, Entertainment, Healthcare, Education, Other |
+| 🏠 Bills & Rent | **40%** | Rent, Bills & Utilities, Food & Dining |
+| 🛒 Daily Life | **30%** | Transportation, Shopping, Entertainment, Healthcare, Education |
 | 📈 Pro Investments | **10%** | Physical Investments, Stocks, Mutual Funds |
 | 💳 Savings | **10%** | Savings (minus Savings Debits) |
+| 📦 Others | **10%** | Other |
 
-* Salary auto-detects from **Salary** income for the selected month (manually editable)
-* Per-bucket progress bars with 🟢 On track / 🟡 Near limit / 🔴 Over budget status
-* Remaining-budget metrics and full breakdown table
-* Expanders showing exactly which categories count toward each bucket
+### Hexz tracker tabs (`BudgetHexz.py`)
 
-### Analytics
+One month picker in the header drives Overview, Analysis and Budget. Data is loaded once per page run and shared by every tab.
 
-* Financial dashboard (income, expenses, net balance, net savings, investments)
-* Income vs Expense comparison by month
-* Category-level breakdowns and charts
-* **Yearly Summary** with monthly breakdown + 🎯 Annual Allocation Check
-* Filter by month & year
+* **➕ Add**: record an Expense, Income or Savings Debit (PKT timezone aware), with a preview before saving.
+* **🏠 Overview**:
+  * KPI cards (income, living costs, net cash flow, savings rate), each with a 12-month sparkline and the change vs last month.
+  * Auto-generated **insights**: savings-rate gap, overspending, month-end forecast, biggest category, biggest mover, unusual charges, recurring commitments, no-spend days.
+  * A 12-month cash-flow chart and a savings-rate trend against the 20% target.
+  * A **month-end forecast** card: projected living costs, daily burn, and the daily allowance that keeps you at your 3-month average.
+  * A long-term health panel: emergency runway, debt-to-income, net worth, investment totals.
+* **🔬 Analysis**:
+  * *Categories*: donut for the month, 12-month stacked trend, biggest movers vs last month, each category as % of income.
+  * *Spending patterns*: daily spend with a running total against your average pace, weekday × month heatmap, average spend per weekday, largest expenses.
+  * *Recurring*: detects rent, bills and subscriptions (same category and description, or the same exact amount, in 3+ months with a stable amount) and shows the monthly and yearly commitment.
+  * *Unusual charges*: transactions 2+ standard deviations above their category's normal and at least 1.5× its median.
+  * *Money flow*: a Sankey diagram from income sources to budget buckets to categories.
+* **🎯 Budget**: salary allocation per bucket, with a target vs actual chart, pace-based "trending over" warnings and optional rollover of last month's leftover.
+* **🧾 Transactions**:
+  * Filters: date range, multi-type, multi-category, amount and text search.
+  * Sorting and **CSV export**.
+  * Summary charts.
+  * Delete with confirmation, covering every type including Savings Debits.
+* **📅 Year in Review**:
+  * Annual KPIs vs the previous year.
+  * A month-by-month chart with cumulative net.
+  * Expense and income breakdowns.
+  * An annual allocation check.
+  * Year-over-year spend on matching months.
+  * A monthly table.
 
-### Filtering & Search
-
-* Date range, amount range, category & transaction-type filters
-* Spending-over-time line charts and category bar charts
+"Living costs" means expenses excluding money moved into Savings or investments. Everything is derived from the existing Notion fields; the Notion schema is unchanged.
 
 ### Data Safety
 
