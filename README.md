@@ -40,7 +40,7 @@ All apps follow a consistent design philosophy, share cookie-based authenticatio
 
 ## 💸 Personal Budget Trackers (`BudgetHexz.py` / `ToobszBudget.py`)
 
-Two personalized budget apps with separate Notion backends and credentials. Both share the same allocation plan; **`BudgetHexz.py` has the revamped analytics layout** described below (`ToobszBudget.py` still uses the previous tab layout).
+Two personalized budget apps with separate Notion backends and credentials. Both share the same allocation plan; **`BudgetHexz.py` has the newer layout** described below (`ToobszBudget.py` still uses the older tabs). In `BudgetHexz.py` the shares below are defaults you can change in the app.
 
 ### Budget buckets (both trackers)
 
@@ -52,38 +52,31 @@ Two personalized budget apps with separate Notion backends and credentials. Both
 | 💳 Savings | **10%** | Savings (minus Savings Debits) |
 | 📦 Others | **10%** | Other |
 
-### Hexz tracker tabs (`BudgetHexz.py`)
+### Hexz tracker pages (`BudgetHexz.py`)
 
-One month picker in the header drives Overview, Analysis and Budget. Data is loaded once per page run and shared by every tab.
+The header has the month picker and an **Add transaction** dialog (Expense, Income or Savings Debit, PKT timezone aware) that works from every page. Only the open page is drawn.
 
-* **➕ Add**: record an Expense, Income or Savings Debit (PKT timezone aware), with a preview before saving.
-* **🏠 Overview**:
-  * KPI cards (income, living costs, net cash flow, savings rate), each with a 12-month sparkline and the change vs last month.
-  * Auto-generated **insights**: savings-rate gap, overspending, month-end forecast, biggest category, biggest mover, unusual charges, recurring commitments, no-spend days.
-  * A 12-month cash-flow chart and a savings-rate trend against the 20% target.
-  * A **month-end forecast** card: projected living costs, daily burn, and the daily allowance that keeps you at your 3-month average.
-  * A long-term health panel: emergency runway, debt-to-income, net worth, investment totals.
-* **🔬 Analysis**:
-  * *Categories*: donut for the month, 12-month stacked trend, biggest movers vs last month, each category as % of income.
-  * *Spending patterns*: daily spend with a running total against your average pace, weekday × month heatmap, average spend per weekday, largest expenses.
-  * *Recurring*: detects rent, bills and subscriptions (same category and description, or the same exact amount, in 3+ months with a stable amount) and shows the monthly and yearly commitment.
-  * *Unusual charges*: transactions 2+ standard deviations above their category's normal and at least 1.5× its median.
-  * *Money flow*: a Sankey diagram from income sources to budget buckets to categories.
-* **🎯 Budget**: salary allocation per bucket, with a target vs actual chart, pace-based "trending over" warnings and optional rollover of last month's leftover.
-* **🧾 Transactions**:
-  * Filters: date range, multi-type, multi-category, amount and text search.
-  * Sorting and **CSV export**.
-  * Summary charts.
-  * Delete with confirmation, covering every type including Savings Debits.
-* **📅 Year in Review**:
-  * Annual KPIs vs the previous year.
-  * A month-by-month chart with cumulative net.
-  * Expense and income breakdowns.
-  * An annual allocation check.
-  * Year-over-year spend on matching months.
-  * A monthly table.
+* **Overview**:
+  * **Left to spend**: income minus spending, savings, investments, bills still due this month and what the split still wants saved. Until income arrives it uses the median of the last 3 months.
+  * Income, living costs, net cash flow and savings rate with 12-month sparklines. A month with nothing logged yet shows the last month that has data.
+  * Insights, upcoming charges, goals, month-end forecast, 12-month cash flow, savings-rate trend and long-term health.
+* **Budget**: income by source, the income split (editable percentages, applied to Salary only or all income), bucket progress with month-end warnings, and optional carry-over.
+* **Subscriptions**:
+  * Detects repeating charges and separates subscriptions, fixed bills and ordinary repeat purchases. Weekly, monthly, quarterly and yearly cycles are recognised.
+  * Monthly and yearly cost, share of income, charges due in the next 30 days, charges not logged yet, and price changes.
+  * Add, edit, cancel or hide a charge. A charge logged after you cancelled it raises a warning.
+* **Goals**: target, optional date, monthly amount needed, current pace and expected finish. The balance is the opening amount plus Savings transactions tagged `[Goal name]`, minus tagged Savings Debits.
+* **Analysis**: categories, spending patterns, unusual charges (2+ standard deviations and 1.5× the median) and a money-flow diagram.
+* **Transactions**: filters, search, sorting, CSV export and delete.
+* **Year**: annual totals, month by month, the income split over the year and year-over-year spend.
 
-"Living costs" means expenses excluding money moved into Savings or investments. Everything is derived from the existing Notion fields; the Notion schema is unchanged.
+"Living costs" means expenses excluding money moved into Savings or investments.
+
+**Forecast**: fixed charges already paid, plus fixed charges still due, plus day-to-day spending carried to month-end. Early in the month it leans on the recent average.
+
+**Where settings are saved**: goals, subscription changes and the income split are rows in the same Notion source, with Type `Budget Goal`, `Budget Subscription` or `Budget Split` and JSON in Description. They have no Month, so they never appear in totals or in the monthly email. Don't edit their Description by hand.
+
+**Preview without Notion**: `streamlit run tests/budget_hexz_app.py` runs the app on sample data. Run the tests with `python -m pytest`.
 
 ### Data Safety
 
@@ -272,7 +265,7 @@ streamlit run ItineraryPlanner.py
 | Property    | Type                      |
 | ----------- | ------------------------- |
 | Name        | Title                     |
-| Type        | Select (Income / Expense / Savings Debit) |
+| Type        | Select (Income / Expense / Savings Debit, plus the `Budget …` settings types in `BudgetHexz.py`) |
 | Category    | Rich Text                 |
 | Date        | Date                      |
 | Time        | Rich Text                 |
@@ -314,7 +307,6 @@ streamlit run ItineraryPlanner.py
 * 📈 Financial forecasting & predictive analytics
 * 👥 Multi-user collaboration
 * 🧮 Ride expense vs income correlation insights
-* ⚙️ Customizable allocation percentages per bucket
 
 ---
 

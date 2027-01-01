@@ -1,6 +1,10 @@
 import calendar
 import hashlib
+import hmac
+import json
+import re
 import time
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
@@ -13,6 +17,54 @@ import streamlit as st
 from notion_client import Client
 
 
+STYLE = """
+<style>
+    #MainMenu, header {visibility: hidden;}
+    .block-container {padding-top: 1.5rem; padding-bottom: 4rem; max-width: 1200px;}
+    h1 {font-size: 1.6rem !important; letter-spacing: -0.02em; padding: 0 !important;}
+    h3 {font-size: 1.15rem !important; letter-spacing: -0.01em;}
+    [data-testid="stMetricValue"] {font-size: 1.4rem; font-weight: 600; font-variant-numeric: tabular-nums;}
+    [data-testid="stMetricLabel"] p {font-size: 0.85rem; opacity: 0.75;}
+    .st-key-hero [data-testid="stMetricValue"] {font-size: 2.6rem; letter-spacing: -0.03em; line-height: 1.15;}
+    .st-key-hero {background: color-mix(in srgb, #0F8F6E 9%, transparent); border-color: transparent;}
+
+    /* Page navigation: a radio drawn as a row of pills that scrolls sideways on phones */
+    .st-key-page [role="radiogroup"], .st-key-analysis_view [role="radiogroup"] {
+        flex-wrap: nowrap; overflow-x: auto; gap: 0.25rem; scrollbar-width: none;}
+    .st-key-page label[data-baseweb="radio"], .st-key-analysis_view label[data-baseweb="radio"] {
+        padding: 0.45rem 0.95rem; margin: 0; border-radius: 999px; white-space: nowrap; flex-shrink: 0;
+        cursor: pointer; transition: background 120ms ease;}
+    .st-key-page label[data-baseweb="radio"] > div:first-child,
+    .st-key-analysis_view label[data-baseweb="radio"] > div:first-child {display: none;}
+    .st-key-page label[data-baseweb="radio"] > div:last-child,
+    .st-key-analysis_view label[data-baseweb="radio"] > div:last-child {padding-left: 0;}
+    .st-key-page label:hover, .st-key-analysis_view label:hover {
+        background: color-mix(in srgb, currentColor 8%, transparent);}
+    .st-key-page label:has(input:checked) {background: #0B7A5E;}
+    .st-key-page label:has(input:checked) p {color: #fff; font-weight: 600;}
+    .st-key-analysis_view label:has(input:checked) {background: color-mix(in srgb, currentColor 14%, transparent);}
+    .st-key-page label:has(input:focus-visible), .st-key-analysis_view label:has(input:focus-visible) {
+        outline: 2px solid #0F8F6E; outline-offset: -2px;}
+
+    /* Progress bars follow the accent; over-budget buckets turn red */
+    [data-testid="stProgress"] [role="progressbar"] > div > div > div {background-color: #0F8F6E;}
+    [class*="st-key-over_"] [data-testid="stProgress"] [role="progressbar"] > div > div > div {
+        background-color: #D0453B;}
+
+    @media (max-width: 640px) {  /* headline figures two per row instead of one */
+        [class*="st-key-kpis"] [data-testid="stHorizontalBlock"] {gap: 0.6rem;}
+        [class*="st-key-kpis"] [data-testid="stColumn"] {min-width: calc(50% - 0.6rem); flex: 1 1 calc(50% - 0.6rem);}
+        [class*="st-key-kpis"] [data-testid="stMetricValue"] {font-size: 1.15rem;}
+        .st-key-hero [data-testid="stMetricValue"] {font-size: 2.1rem;}
+    }
+
+    button[kind="primary"], button[kind="primaryFormSubmit"] {
+        background: #0B7A5E !important; border-color: #0B7A5E !important; color: #fff !important;}
+    button[kind="primary"]:hover, button[kind="primaryFormSubmit"]:hover {background: #096650 !important;}
+</style>
+"""
+
+
 def setup_page():
     """Configure Streamlit page settings"""
     st.set_page_config(
@@ -21,18 +73,7 @@ def setup_page():
         layout="wide",
         initial_sidebar_state="collapsed"
     )
-
-    st.markdown("""
-    <style>
-        #MainMenu {visibility: hidden;}
-        header {visibility: hidden;}
-        .block-container {padding-top: 1.5rem; max-width: 1280px;}
-        [data-testid="stMetricValue"] {font-size: 1.35rem; font-variant-numeric: tabular-nums;}
-        [data-testid="stMetricLabel"] p {font-size: 0.85rem; opacity: 0.8;}
-        .stTabs [data-baseweb="tab-list"] {gap: 0.25rem;}
-        h1 {font-size: 1.8rem !important; padding-bottom: 0 !important;}
-    </style>
-    """, unsafe_allow_html=True)
+    st.markdown(STYLE, unsafe_allow_html=True)
 
 
 def hash_password(password):
@@ -52,19 +93,27 @@ class CookieAuth:
         self.user_name = st.secrets.get("auth_name_hexz", "Hexz User")
         self.password_hash = st.secrets.get("auth_password_hexz", "")
 
+    def _sign(self, expires):
+        """Signature only this app can make; changing the password or cookie_key voids old logins."""
+        key = f"{self.cookie_key}:{self.password_hash}".encode()
+        return hmac.new(key, f"{self.username}:{expires}".encode(), hashlib.sha256).hexdigest()
+
     def generate_token(self):
-        """Generate a secure token"""
-        timestamp = datetime.now().isoformat()
-        data = f"{self.username}:{self.cookie_key}:{timestamp}"
-        return hashlib.sha256(data.encode()).hexdigest()
+        """Login token: expiry time plus its signature"""
+        expires = int(time.time()) + self.expiry_days * 86400
+        return f"{expires}.{self._sign(expires)}"
 
     def verify_token(self, token):
-        """Verify if token is valid"""
-        return len(token) == 64 and token.isalnum()
+        """True only for an unexpired token signed by this app"""
+        expires, _, signature = str(token).partition(".")
+        if not self.password_hash or not (expires.isascii() and expires.isdigit()):
+            return False
+        return (hmac.compare_digest(signature.encode(), self._sign(expires).encode())
+                and int(expires) > time.time())
 
     def verify_password(self, password):
         """Verify password against hash"""
-        return hash_password(password) == self.password_hash
+        return hmac.compare_digest(hash_password(password).encode(), self.password_hash.encode())
 
     def set_auth_cookie(self):
         """Set authentication cookie"""
@@ -139,7 +188,7 @@ EXPENSE_CATEGORIES = [
 ]
 
 INCOME_CATEGORIES = [
-    "Salary", "Freelance", "Bonus", "Investment", "Gift", "Other"
+    "Salary", "Freelance", "SaaS", "Bonus", "Investment", "Gift", "Other"
 ]
 
 SAVINGS_DEBIT_CATEGORIES = [
@@ -173,6 +222,9 @@ BUCKET_CATEGORIES = {
     "Savings": ["Savings"],
     "Others": ["Other"],
 }
+
+# Buckets where reaching the target is the aim, not a limit
+SAVING_BUCKETS = ("Pro Investments", "Savings")
 
 BUCKET_EMOJIS = {
     "Bills & Rent": "🏠",
@@ -304,22 +356,24 @@ def compute_bucket_actuals(df):
     return result
 
 
-def build_allocation_frame(salary, actuals):
-    """Allocation summary; Decimal arithmetic, floats only for display compat."""
+def build_allocation_frame(salary, actuals, allocations=None, targets=None):
+    """Allocation summary; Decimal arithmetic, floats only for display compat.
+
+    `targets` overrides the plain share-of-income targets (used for carry-over).
+    """
     salary_dec = to_currency(salary)
     rows = []
-    for name, pct in BUDGET_ALLOCATIONS.items():
-        target = (salary_dec * to_currency(pct)).quantize(CENT, rounding=ROUND_HALF_UP)
+    for name, pct in (allocations or BUDGET_ALLOCATIONS).items():
+        target = to_currency(targets[name] if targets else salary_dec * to_currency(pct))
         actual = to_currency(actuals.get(name, 0) if actuals else 0)
-        remaining = (target - actual).quantize(CENT, rounding=ROUND_HALF_UP)
         ratio = safe_ratio(actual, target)
         rows.append({
             "Bucket": name,
             "Allocation": f"{_to_float(pct) * 100:.0f}%",
             "Target (PKR)": float(target),
             "Actual (PKR)": float(actual),
-            "Remaining (PKR)": float(remaining),
-            "Utilized": f"{ratio * 100:.1f}%" if _to_float(target) > 0 else "—",
+            "Remaining (PKR)": float(target - actual),
+            "Utilized": f"{ratio * 100:.1f}%" if target > 0 else "—",
         })
     return pd.DataFrame(rows, columns=[
         "Bucket", "Allocation", "Target (PKR)", "Actual (PKR)",
@@ -327,7 +381,7 @@ def build_allocation_frame(salary, actuals):
     ])
 
 
-# --- Spending pace / forecasting (YNAB-style "trending over") ---
+# --- Spending pace ---
 def days_in_month(year: int, month: int) -> int:
     return calendar.monthrange(int(year), int(month))[1]
 
@@ -336,7 +390,7 @@ def pace_info(year: int, month: int, today=None) -> dict:
     """days_elapsed/days_in_month pace ratio; past=1.0, future=0.0, current=day/dim."""
     dim = days_in_month(year, month)
     if today is None:
-        today = datetime.now(pytz.timezone(PKT_TZ_NAME)).date()
+        today = pkt_now().date()
     if isinstance(today, datetime):
         today = today.date()
     if today.year == year and today.month == month:
@@ -348,43 +402,6 @@ def pace_info(year: int, month: int, today=None) -> dict:
                 "pace_ratio": 1.0, "is_current_month": False}
     return {"days_elapsed": 0, "days_in_month": dim,
             "pace_ratio": 0.0, "is_current_month": False}
-
-
-def project_month_end_spend(actual_so_far, pace_ratio):
-    """Projected month-end: actual / pace_ratio (Decimal); None if pace <= 0."""
-    try:
-        pace = float(pace_ratio)
-    except (TypeError, ValueError):
-        return None
-    if pace <= 0:
-        return None
-    return (to_currency(actual_so_far) / Decimal(str(pace))).quantize(
-        CENT, rounding=ROUND_HALF_UP)
-
-
-def is_overshoot_projected(actual_so_far, target, pace_ratio,
-                           is_current_month: bool = True) -> bool:
-    """True when burn rate guarantees overshoot even though actual < target today.
-
-    Why it matters: 80% of budget spent by day 12 looks "on track" on a plain
-    ratio but is already doomed. Flagging projected > target is what separates
-    a tracker from a real budgeting tool. Current month only.
-    """
-    if not is_current_month:
-        return False
-    try:
-        pace = float(pace_ratio)
-    except (TypeError, ValueError):
-        return False
-    if pace <= 0:
-        return False
-    target_dec = to_currency(target)
-    if target_dec <= 0:
-        return False
-    projected = project_month_end_spend(actual_so_far, pace)
-    if projected is None:
-        return False
-    return projected > target_dec
 
 
 # --- Rolling trends / health / timezone helpers ---
@@ -585,57 +602,35 @@ def compute_net_worth(total_assets, total_liabilities) -> Decimal:
         CENT, rounding=ROUND_HALF_UP)
 
 
-def render_bucket_progress(name, pct, target, actual, year=None, month=None, today=None):
-    """Render bucket with progress bar, status, and pace/forecast warning badge."""
-    target_dec, actual_dec = to_currency(target), to_currency(actual)
-    ratio = safe_ratio(actual_dec, target_dec)
+def render_bucket_progress(name, pct, target, actual, projected=None):
+    """One bucket: progress bar, what's left, and where it's heading.
 
-    if year is not None and month is not None:
-        info = pace_info(int(year), int(month), today=today)
-        projected = project_month_end_spend(actual_dec, info["pace_ratio"]) \
-            if info["is_current_month"] else actual_dec
-        overshoot = is_overshoot_projected(actual_dec, target_dec,
-                                           info["pace_ratio"], info["is_current_month"])
-    else:
-        info = {"pace_ratio": 0.0, "is_current_month": False,
-                "days_elapsed": 0, "days_in_month": 0}
-        projected, overshoot = actual_dec, False
-
-    if _to_float(target_dec) <= 0:
-        status = "⚪ No target"
-    elif ratio > 1.0:
-        status = "🔴 Over budget"
-    elif overshoot:
-        status = "🟠 On pace to overshoot ⚠️"
+    `projected` is the month-end estimate for the current month, or None. For
+    savings and investments reaching the target is the aim, so going past it
+    is never shown as overspending.
+    """
+    target, actual = _to_float(target), _to_float(actual)
+    ratio = safe_ratio(actual, target)
+    saving = name in SAVING_BUCKETS
+    gap = target - actual
+    if target <= 0:
+        status = ":gray[No target]"
+    elif saving:
+        status = ":green[Target reached]" if ratio >= 1 else f"{pkr_round(gap)} still to move"
+    elif ratio > 1:
+        status = f":red[Over by {pkr_round(-gap)}]"
+    elif projected is not None and projected > target:
+        status = f":orange[Heading over: about {pkr_round(projected)} by month-end]"
     elif ratio >= 0.9:
-        status = "🟡 Near limit"
+        status = f":orange[Close to the limit: {pkr_round(gap)} left]"
     else:
-        status = "🟢 On track"
-
-    remaining = (target_dec - actual_dec).quantize(CENT, rounding=ROUND_HALF_UP)
-
-    with st.container(border=True):
-        col_1, col_2, col_3 = st.columns([2, 3, 2])
-        col_1.metric(
-            f"{BUCKET_EMOJIS.get(name, '🎯')} {name}",
-            f"{_to_float(pct) * 100:.0f}% of salary",
-            f"Target PKR {_to_float(target_dec):,.0f}"
-        )
-        col_2.write(f"**Spent:** PKR {_to_float(actual_dec):,.2f} ({ratio * 100:.1f}% of target)")
-        col_2.progress(min(ratio, 1.0))
-        if info["is_current_month"] and projected is not None:
-            col_2.caption(
-                f"📈 Day {info['days_elapsed']}/{info['days_in_month']} · "
-                f"projected {format_pkr(projected)}"
-                + (" ⚠️ trending over target" if overshoot else "")
-            )
-        col_3.metric(
-            "Remaining",
-            f"PKR {_to_float(remaining):,.2f}",
-            delta=f"{'over' if remaining < 0 else 'left'}",
-            delta_color="inverse" if remaining < 0 else "normal",
-        )
-        st.caption(status)
+        status = f":green[On track: {pkr_round(gap)} left]"
+    over = not saving and target > 0 and ratio > 1
+    with st.container(border=True, key=f"{'over' if over else 'bucket'}_{name}"):
+        split_row(f"**{BUCKET_EMOJIS.get(name, '🎯')} {name}** · {pct * 100:.0f}%",
+                  f"**{pkr_short(actual)}** of {pkr_short(target)} ({ratio * 100:.0f}%)")
+        st.progress(min(max(ratio, 0.0), 1.0))
+        st.markdown(f":small[{status}]")
 
 
 class NotionService:
@@ -657,8 +652,16 @@ class NotionService:
             st.error(f"Failed to initialize Notion client: {e}")
             return None
 
+    def get_transactions(self, month=None):
+        """All rows (optionally one month's), or None when Notion can't be reached."""
+        try:
+            return self._fetch_rows(month)
+        except Exception as e:
+            st.error(f"Error fetching transactions: {e}")
+            return None
+
     @st.cache_data(ttl=300)
-    def get_transactions(_self, month=None):
+    def _fetch_rows(_self, month=None):
         """
         Fetch transactions from Notion with optional month filter.
 
@@ -669,48 +672,44 @@ class NotionService:
         has_more = True
         start_cursor = None
 
-        try:
-            while has_more:
-                query_params = {"data_source_id": _self.datasource_id}
+        while has_more:
+            query_params = {"data_source_id": _self.datasource_id}
 
-                if month:
-                    query_params["filter"] = {
-                        "property": "Month",
-                        "rich_text": {
-                            "equals": month
-                        }
+            if month:
+                query_params["filter"] = {
+                    "property": "Month",
+                    "rich_text": {
+                        "equals": month
                     }
+                }
 
-                if start_cursor:
-                    query_params["start_cursor"] = start_cursor
+            if start_cursor:
+                query_params["start_cursor"] = start_cursor
 
-                data = _self.client.data_sources.query(**query_params)
+            data = _self.client.data_sources.query(**query_params)
 
-                for row in data["results"]:
-                    props = row["properties"]
-                    transactions.append({
-                        "id": row["id"],
-                        "date": props["Date"]["date"]["start"] if props["Date"]["date"] else None,
-                        "time": props["Time"]["rich_text"][0]["text"]["content"] if props["Time"][
-                            "rich_text"] else "Unknown",
-                        "type": props["Type"]["select"]["name"] if props["Type"]["select"] else "Unknown",
-                        "category": props["Category"]["rich_text"][0]["text"]["content"] if props["Category"][
-                            "rich_text"] else "Unknown",
-                        # Decimal-at-ingestion: quantize once so float drift never enters totals.
-                        "amount": float(to_currency(props["Amount"]["number"] if props["Amount"]["number"] else 0)),
-                        "month": props["Month"]["rich_text"][0]["text"]["content"] if props["Month"][
-                            "rich_text"] else "Unknown",
-                        "description": props["Description"]["rich_text"][0]["text"]["content"] if
-                        props["Description"]["rich_text"] else ""
-                    })
+            for row in data["results"]:
+                props = row["properties"]
+                transactions.append({
+                    "id": row["id"],
+                    "date": props["Date"]["date"]["start"] if props["Date"]["date"] else None,
+                    "time": props["Time"]["rich_text"][0]["text"]["content"] if props["Time"][
+                        "rich_text"] else "Unknown",
+                    "type": props["Type"]["select"]["name"] if props["Type"]["select"] else "Unknown",
+                    "category": props["Category"]["rich_text"][0]["text"]["content"] if props["Category"][
+                        "rich_text"] else "Unknown",
+                    # Decimal-at-ingestion: quantize once so float drift never enters totals.
+                    "amount": float(to_currency(props["Amount"]["number"] if props["Amount"]["number"] else 0)),
+                    "month": props["Month"]["rich_text"][0]["text"]["content"] if props["Month"][
+                        "rich_text"] else "Unknown",
+                    # Long text is stored in several segments; settings need all of them.
+                    "description": "".join(part["plain_text"] for part in props["Description"]["rich_text"]),
+                })
 
-                has_more = data.get("has_more", False)
-                start_cursor = data.get("next_cursor")
+            has_more = data.get("has_more", False)
+            start_cursor = data.get("next_cursor")
 
-            return transactions
-        except Exception as e:
-            st.error(f"Error fetching transactions: {e}")
-            return []
+        return transactions
 
     def save_transaction(self, transaction_type, category, date_obj, time_obj, amount, description):
         """Save transaction to Notion (PKT-aware month label, quantized amount)."""
@@ -754,6 +753,28 @@ class NotionService:
             st.error(f"Error saving transaction: {e}")
             return False
 
+    def save_setting(self, setting_type, name, data, page_id=None):
+        """Create or update a goal, subscription or income split (stored as JSON)."""
+        text = json.dumps(data, ensure_ascii=False)
+        properties = {
+            "Name": {"title": [{"text": {"content": f"{setting_type} - {name}"}}]},
+            "Type": {"select": {"name": setting_type}},
+            "Category": {"rich_text": [{"text": {"content": name}}]},
+            # Notion allows 2000 characters per text segment.
+            "Description": {"rich_text": [{"text": {"content": text[i:i + 1900]}}
+                                          for i in range(0, len(text), 1900)]},
+        }
+        try:
+            if page_id:
+                self.client.pages.update(page_id, properties=properties)
+            else:
+                self.client.pages.create(parent={"data_source_id": self.datasource_id}, properties=properties)
+            st.cache_data.clear()
+            return True
+        except Exception as e:
+            st.error(f"Error saving {name}: {e}")
+            return False
+
     def delete_transaction(self, transaction_id):
         """Archive a transaction in Notion"""
         try:
@@ -765,52 +786,57 @@ class NotionService:
             return False
 
 
-def render_add_transaction_tab(notion_service):
-    """Render the Add Transaction tab"""
-    st.header("💸 Add a Transaction")
-    flash = st.session_state.pop("add_flash", None)
-    if flash:
-        st.success(flash)
+def flash(message):
+    """Show a toast after the next rerun."""
+    st.session_state["flash"] = message
 
-    pkt = pytz.timezone("Asia/Karachi")
-    now_pkt = datetime.now(pkt)
 
-    transaction_type = st.selectbox("Type", ["Expense", "Income", "Savings Debit"])
+@st.dialog("Add a transaction", on_dismiss="ignore")
+def add_transaction_dialog(notion_service, goals):
+    render_add_transaction(notion_service, goals)
+
+
+def render_add_transaction(notion_service, goals=()):
+    now_pkt = pkt_now()
+    transaction_type = st.segmented_control(
+        "Type", ["Expense", "Income", "Savings Debit"], default="Expense", key="add_type") or "Expense"
     if transaction_type == "Expense":
-        category = st.selectbox("Category", EXPENSE_CATEGORIES)
+        category = st.selectbox("Category", EXPENSE_CATEGORIES, key="add_cat_expense")
     elif transaction_type == "Income":
-        category = st.selectbox("Category", INCOME_CATEGORIES)
+        category = st.selectbox("Category", INCOME_CATEGORIES, key="add_cat_income")
     else:
-        transaction_type = "Savings Debit"
-        st.info("💡 This will be deducted from your Savings balance.")
-        category = st.selectbox("Spending Category", SAVINGS_DEBIT_CATEGORIES)
+        st.caption("Money spent out of your savings. It's deducted from your savings balance.")
+        category = st.selectbox("Spending category", SAVINGS_DEBIT_CATEGORIES, key="add_cat_debit")
 
-    with st.form("transaction_form", clear_on_submit=False):
-        transaction_date = st.date_input("Date", now_pkt.date())
-        transaction_time = st.time_input("Time", now_pkt.time(), key="transaction_time")
-        amount = st.number_input("Amount (PKR)", min_value=0, step=50)
-        description = st.text_input("Description (Optional)")
+    tag = None
+    if goals and (transaction_type == "Savings Debit" or category == "Savings"):
+        names = {g["tag"]: g["name"] for g in goals}
+        tag = st.selectbox("Goal", [None, *names], key="add_goal",
+                           format_func=lambda t: names.get(t, "Not for a specific goal"))
 
-        preview = st.form_submit_button("Preview Transaction")
-        submitted = st.form_submit_button("Save Transaction")
+    with st.form("transaction_form", clear_on_submit=False, border=False):
+        amount = st.number_input("Amount (PKR)", min_value=0, step=50, value=None, placeholder="0")
+        description = st.text_input("Description (optional)", max_chars=1500,
+                                    placeholder="e.g. Netflix, groceries",
+                                    help="Use the same wording each time so repeat charges are recognised.")
+        c1, c2 = st.columns(2)
+        transaction_date = c1.date_input("Date", now_pkt.date(), key="transaction_date")
+        transaction_time = c2.time_input("Time", now_pkt.time(), key="transaction_time")
+        b1, b2 = st.columns(2)
+        submitted = b1.form_submit_button("Save", type="primary", width="stretch")
+        preview = b2.form_submit_button("Preview", width="stretch")
 
     if preview:
-        transaction_dt = datetime.combine(transaction_date, transaction_time)
-        transaction_dt_pkt = pkt.localize(transaction_dt)
-        formatted_dt = transaction_dt_pkt.strftime("%d-%m-%Y at %I:%M %p")
-        emoji = "➖" if transaction_type == "Expense" else "➕" if transaction_type == "Income" else "➖"
-        st.info(f"Preview {emoji} {transaction_type}: {category} | {formatted_dt} | PKR {amount:,}")
-
+        sign = "+" if transaction_type == "Income" else "−"
+        st.info(f"{transaction_type} · {category} · {sign}{format_pkr(amount)} · "
+                f"{transaction_date:%d %b %Y} at {transaction_time:%I:%M %p}")
     if submitted:
-        if amount > 0 and category and transaction_type:
-            if notion_service.save_transaction(transaction_type, category, transaction_date, transaction_time,
-                                               amount, description):
-                # Rerun so every tab is rebuilt from fresh data (tabs share one load per run).
-                st.session_state["add_flash"] = (
-                    f"Saved {transaction_type} · {category} · {format_pkr(amount)} ✅")
-                st.rerun()
-        else:
-            st.warning("⚠️ Missing or Invalid Data Detected!")
+        if not amount:
+            st.warning("Enter an amount above 0.")
+        elif notion_service.save_transaction(transaction_type, category, transaction_date, transaction_time,
+                                             amount, tag_description(description, tag) if tag else description):
+            flash(f"Saved {transaction_type} · {category} · {format_pkr(amount)}")
+            st.rerun()
 
 
 # ---------------------------------------------------------------------------
@@ -823,14 +849,20 @@ INVESTMENT_CATEGORIES = ("Physical Investments", "Stocks", "Mutual Funds")
 # Expense rows that move money into savings/investments rather than consuming it.
 NON_SPEND_CATEGORIES = ("Savings",) + INVESTMENT_CATEGORIES
 WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-COLORS = {
+COLORS = {  # mid-tones that read on both the light and dark theme
     "income": "#2E9E6B",
-    "expense": "#E4572E",
-    "living": "#E4572E",
-    "net": "#29335C",
-    "saved": "#3E7CB1",
-    "invested": "#7B4FA0",
+    "expense": "#DB6443",
+    "living": "#DB6443",
+    "net": "#7C83DB",
+    "saved": "#3F8FC4",
+    "invested": "#9A6CC2",
     "target": "#9AA0A6",
+}
+SERIES_COLORS = ["#2E9E6B", "#3F8FC4", "#E0A030", "#9A6CC2", "#DB6443", "#4FB3A9", "#C2608F", "#8A9A3B", "#9AA0A6"]
+CATEGORY_COLORS = {  # fixed, so a category keeps its colour on every chart
+    "Rent": "#3F8FC4", "Bills & Utilities": "#4FB3A9", "Food & Dining": "#DB6443", "Transportation": "#E0A030",
+    "Shopping": "#C2608F", "Entertainment": "#9A6CC2", "Healthcare": "#2E9E6B", "Education": "#7C83DB",
+    "Other": "#8A9A3B", "Everything else": "#9AA0A6",
 }
 FRAME_COLUMNS = ["id", "date", "time", "type", "category", "amount", "month", "description"]
 
@@ -960,51 +992,6 @@ def daily_spend(df, period) -> pd.DataFrame:
     return frame
 
 
-def detect_recurring(df, min_months: int = 3, max_cv: float = 0.15, today=None) -> pd.DataFrame:
-    """Find repeating charges (rent, subscriptions, bills).
-
-    A charge is recurring when the same category + description (or, with no
-    description, the same exact amount) shows up in at least `min_months`
-    different months with a stable amount (coefficient of variation <= max_cv).
-    """
-    cols = ["Name", "Category", "Typical amount", "Months seen", "Last charged",
-            "Yearly cost", "Active"]
-    work = df[df["is_spend"] & df["period"].notna()].copy() if df is not None and not df.empty else None
-    if work is None or work.empty:
-        return pd.DataFrame(columns=cols)
-    desc = work["description"].str.strip().str.lower()
-    work["key"] = desc.where(desc != "", "≈" + work["amount"].round(0).astype(int).astype(str))
-    last_seen_cutoff = (pd.Timestamp(today) if today is not None
-                        else work["dt"].max()) - pd.Timedelta(days=45)
-    rows = []
-    for (category, key), grp in work.groupby(["category", "key"]):
-        months_seen = grp["period"].nunique()
-        if months_seen < min_months:
-            continue
-        mean = grp["amount"].mean()
-        if mean <= 0:
-            continue
-        cv = grp["amount"].std(ddof=0) / mean
-        if cv > max_cv:
-            continue
-        per_month = len(grp) / months_seen
-        typical = float(grp["amount"].median())
-        last = grp["dt"].max()
-        name = grp["description"].iloc[-1].strip() or category
-        rows.append({
-            "Name": name,
-            "Category": category,
-            "Typical amount": typical,
-            "Months seen": int(months_seen),
-            "Last charged": last.date() if pd.notna(last) else None,
-            "Yearly cost": round(typical * per_month * 12, 2),
-            "Active": bool(pd.notna(last) and last >= last_seen_cutoff),
-        })
-    if not rows:
-        return pd.DataFrame(columns=cols)
-    return pd.DataFrame(rows, columns=cols).sort_values("Yearly cost", ascending=False).reset_index(drop=True)
-
-
 def detect_anomalies(df, z_threshold: float = 2.0, min_samples: int = 5) -> pd.DataFrame:
     """Living-cost transactions far above normal for their own category.
 
@@ -1026,44 +1013,6 @@ def detect_anomalies(df, z_threshold: float = 2.0, min_samples: int = 5) -> pd.D
     work["times_typical"] = work["amount"] / work["median"].where(work["median"] > 0)
     flagged = work[(work["z"] >= z_threshold) & (work["amount"] >= 1.5 * work["median"])]
     return flagged.sort_values("z", ascending=False)[cols].reset_index(drop=True)
-
-
-def forecast_period(df, period, today=None) -> dict:
-    """Month-end living-cost forecast from the current burn rate.
-
-    Compares against the average of the 3 months before `period`, and gives a
-    daily allowance that would keep the month at that average.
-    """
-    info = pace_info(period.year, period.month, today=today)
-    spend = df[df["is_spend"]] if df is not None and not df.empty else pd.DataFrame(columns=["period", "amount"])
-    spent = float(spend.loc[spend["period"] == period, "amount"].sum())
-    history = [float(spend.loc[spend["period"] == period - k, "amount"].sum()) for k in (1, 2, 3)]
-    history = [h for h in history if h > 0]
-    baseline = sum(history) / len(history) if history else 0.0
-    elapsed = info["days_elapsed"]
-    if info["is_current_month"]:
-        projected = spent / info["pace_ratio"] if info["pace_ratio"] > 0 else spent
-    elif info["pace_ratio"] >= 1.0:
-        projected = spent
-    else:
-        projected = None
-    days_left = info["days_in_month"] - elapsed if info["is_current_month"] else 0
-    allowance = None
-    if info["is_current_month"] and days_left > 0 and baseline > 0:
-        allowance = max(baseline - spent, 0.0) / days_left
-    return {
-        "spent": round(spent, 2),
-        "projected": round(projected, 2) if projected is not None else None,
-        "baseline": round(baseline, 2),
-        "baseline_months": len(history),
-        "daily_burn": round(spent / elapsed, 2) if elapsed else 0.0,
-        "days_elapsed": elapsed,
-        "days_in_month": info["days_in_month"],
-        "days_left": days_left,
-        "daily_allowance": round(allowance, 2) if allowance is not None else None,
-        "is_current_month": info["is_current_month"],
-        "vs_baseline": (projected - baseline) / baseline if projected is not None and baseline > 0 else None,
-    }
 
 
 def bucket_for_category(category) -> str:
@@ -1116,11 +1065,14 @@ def sankey_flows(month_df) -> dict:
     }
 
 
-def build_insights(df, period, today=None, savings_target: float = DEFAULT_SAVINGS_RATE_TARGET) -> list:
+def build_insights(df, period, today=None, savings_target: float = DEFAULT_SAVINGS_RATE_TARGET,
+                   commitments=None, goals=()) -> list:
     """Plain-language findings for the selected month, most useful first."""
     insights = []
     if df is None or df.empty or period is None:
         return insights
+    if commitments is None:
+        commitments = build_commitments(df, today=today)
     cash = monthly_cashflow(df)
     row = cash.loc[period] if period in cash.index else None
 
@@ -1132,27 +1084,27 @@ def build_insights(df, period, today=None, savings_target: float = DEFAULT_SAVIN
         else:
             gap = (savings_target - rate) * float(row["income"])
             insights.append(("⚠️", f"Savings rate is **{rate * 100:.0f}%**, below the "
-                                  f"{savings_target * 100:.0f}% target — about {format_pkr(gap)} short."))
+                                  f"{savings_target * 100:.0f}% target — about {pkr_round(gap)} short."))
     if row is not None and row["expense"] > row["income"] > 0:
-        insights.append(("🔻", f"You spent **{format_pkr(row['expense'] - row['income'])}** more than you earned."))
+        insights.append(("🔻", f"You spent **{pkr_round(row['expense'] - row['income'])}** more than you earned."))
 
-    fc = forecast_period(df, period, today=today)
+    fc = forecast_period(df, period, today=today, commitments=commitments)
     if fc["is_current_month"] and fc["vs_baseline"] is not None and fc["baseline_months"] >= 2:
         direction = "above" if fc["vs_baseline"] > 0 else "below"
         icon = "🔥" if fc["vs_baseline"] > 0.10 else "📉" if fc["vs_baseline"] < -0.05 else "➖"
-        insights.append((icon, f"At today's pace, living costs reach **{format_pkr(fc['projected'])}** "
+        insights.append((icon, f"At today's pace, living costs reach **{pkr_round(fc['projected'])}** "
                                f"by month-end — {abs(fc['vs_baseline']) * 100:.0f}% {direction} your "
                                f"{fc['baseline_months']}-month average."))
-        if fc["daily_allowance"] is not None:
+        if fc["daily_allowance"]:
             insights.append(("🎯", f"To stay at your average, keep daily spend under "
-                                  f"**{format_pkr(fc['daily_allowance'])}** for the last {fc['days_left']} days."))
+                                  f"**{pkr_round(fc['daily_allowance'])}** for the remaining {fc['days_left']} day(s)."))
 
     spend = df[df["is_spend"] & (df["period"] == period)]
     if not spend.empty:
         by_cat = spend.groupby("category")["amount"].sum().sort_values(ascending=False)
         share = by_cat.iloc[0] / by_cat.sum() if by_cat.sum() > 0 else 0
         insights.append(("🏷️", f"**{by_cat.index[0]}** was the biggest living cost at "
-                              f"{share * 100:.0f}% ({format_pkr(by_cat.iloc[0])})."))
+                              f"{share * 100:.0f}% ({pkr_round(by_cat.iloc[0])})."))
 
     movers = category_movers(df, period)
     movers = movers[movers["Last month"] > 0]
@@ -1161,29 +1113,539 @@ def build_insights(df, period, today=None, savings_target: float = DEFAULT_SAVIN
         if abs(top["Change"]) > 0:
             word = "up" if top["Change"] > 0 else "down"
             insights.append(("📊", f"**{top['Category']}** is {word} {abs(top['Change %']) * 100:.0f}% "
-                                  f"({'+' if top['Change'] > 0 else '-'}{format_pkr(abs(top['Change']))}) vs last month."))
+                                  f"({'+' if top['Change'] > 0 else '-'}{pkr_round(abs(top['Change']))}) vs last month."))
 
     anomalies = detect_anomalies(df)
     month_anoms = anomalies[anomalies["period"] == period]
     if not month_anoms.empty:
         worst = month_anoms.iloc[0]
         insights.append(("🚨", f"{len(month_anoms)} unusual charge(s) this month — largest: "
-                              f"{format_pkr(worst['amount'])} on {worst['category']} "
+                              f"{pkr_round(worst['amount'])} on {worst['category']} "
                               f"({worst['times_typical']:.1f}× your usual)."))
 
-    recurring = detect_recurring(df, today=today)
-    active = recurring[recurring["Active"]] if not recurring.empty else recurring
-    if not active.empty:
-        insights.append(("🔁", f"{len(active)} recurring charge(s) cost about "
-                              f"**{format_pkr(active['Yearly cost'].sum() / 12)}/month** "
-                              f"({format_pkr(active['Yearly cost'].sum())}/year)."))
+    active = active_commitments(commitments)
+    if active:
+        yearly = sum(c["yearly"] for c in active)
+        insights.append(("🔁", f"{len(active)} recurring charge(s) cost about **{pkr_round(yearly / 12)}/month** "
+                              f"({pkr_round(yearly)}/year)."))
+    for goal in goals:
+        progress = goal_progress(goal, df, today=today)
+        if progress["status"] == "behind":
+            insights.append(("⏳", f"**{goal['name']}** needs {pkr_round(progress['required'])} a month to finish on "
+                                  f"time; you're adding {pkr_round(progress['pace'])}."))
 
     if fc["days_elapsed"] > 0 and not df[df["period"] == period].empty:
         days = daily_spend(df, period).head(fc["days_elapsed"])
         no_spend = int((days["spent"] == 0).sum())
         if no_spend:
-            insights.append(("🌱", f"{no_spend} no-spend day(s) out of {fc['days_elapsed']} so far."))
+            insights.append(("🌱", f"{no_spend} no-spend day(s) out of {fc['days_elapsed']}."))
     return insights
+
+
+# ---------------------------------------------------------------------------
+# Saved settings: goals, subscriptions and the income split.
+# Each one is a row in the same Notion source with its own Type and the values as
+# JSON in Description. Month stays blank, so the monthly summary email (which
+# filters on Month and only counts Income/Expense) never sees these rows.
+# ---------------------------------------------------------------------------
+GOAL_TYPE = "Budget Goal"
+SUBSCRIPTION_TYPE = "Budget Subscription"
+SPLIT_TYPE = "Budget Split"
+SETTING_TYPES = (GOAL_TYPE, SUBSCRIPTION_TYPE, SPLIT_TYPE)
+SPLIT_BASES = {"salary": "Salary only", "income": "All income"}
+
+
+def separate_settings(rows):
+    """Split raw Notion rows into (transactions, settings).
+
+    settings = {Type: [dict, ...]}, each dict carrying its Notion `page_id`.
+    Rows whose JSON can't be read are skipped rather than breaking the app.
+    """
+    transactions, settings = [], {t: [] for t in SETTING_TYPES}
+    for row in rows or []:
+        if row.get("type") not in SETTING_TYPES:
+            transactions.append(row)
+            continue
+        try:
+            data = json.loads(row.get("description") or "")
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            settings[row["type"]].append({**data, "page_id": row["id"]})
+    return transactions, settings
+
+
+def read_split(saved) -> dict:
+    """Saved split as {"allocations", "base", "page_id"}; defaults when missing or invalid."""
+    for item in saved or []:
+        shares = item.get("shares")
+        if valid_shares(shares):
+            base = item.get("base")
+            return {"allocations": {b: shares[b] / 100 for b in BUDGET_ALLOCATIONS},
+                    "base": base if base in SPLIT_BASES else "salary",
+                    "page_id": item.get("page_id")}
+    page_id = saved[0].get("page_id") if saved else None
+    return {"allocations": dict(BUDGET_ALLOCATIONS), "base": "salary", "page_id": page_id}
+
+
+def valid_shares(shares) -> bool:
+    """Whole percentages, one per bucket, adding up to exactly 100."""
+    return (isinstance(shares, dict) and set(shares) == set(BUDGET_ALLOCATIONS)
+            and all(isinstance(v, int) and v >= 0 for v in shares.values())
+            and sum(shares.values()) == 100)
+
+
+def split_base_amount(frame, base) -> float:
+    """Income that the split applies to: Salary only, or every income source."""
+    if frame is None or frame.empty:
+        return 0.0
+    mask = frame["type"] == "Income"
+    if base != "income":
+        mask &= frame["category"] == "Salary"
+    return float(_series_decimal_sum(frame.loc[mask, "amount"]))
+
+
+def income_by_source(df, period) -> pd.DataFrame:
+    """This month's income per source, its share, and the average of the 3 months before."""
+    cols = ["Source", "This month", "Share", "3-month average"]
+    income = df[df["type"] == "Income"]
+    now = income[income["period"] == period].groupby("category")["amount"].sum()
+    before = income[income["period"].isin([period - k for k in (1, 2, 3)])]
+    average = before.groupby("category")["amount"].sum() / max(before["period"].nunique(), 1)
+    both = pd.concat([now.rename("This month"), average.rename("3-month average")], axis=1).fillna(0.0)
+    if both.empty:
+        return pd.DataFrame(columns=cols)
+    both["Share"] = both["This month"] / both["This month"].sum() if both["This month"].sum() > 0 else 0.0
+    both = both.sort_values(["This month", "3-month average"], ascending=False)
+    return both.rename_axis("Source").reset_index()[cols]
+
+
+# --- Recurring charges and subscriptions ---
+CYCLE_MONTHS = {"Monthly": 1, "Quarterly": 3, "Yearly": 12}
+CYCLES = ["Weekly", *CYCLE_MONTHS]
+CHARGES_PER_YEAR = {"Weekly": 52, "Monthly": 12, "Quarterly": 4, "Yearly": 1}
+KIND_SUBSCRIPTION, KIND_BILL, KIND_HABIT = "Subscription", "Fixed bill", "Repeat purchase"
+SUBSCRIPTION_NAMES = re.compile(
+    r"\b(netflix|spotify|youtube|icloud|apple|google one|chatgpt|openai|claude|prime|disney|"
+    r"hbo|hulu|adobe|canva|notion|github|figma|microsoft 365|office 365|dropbox|playstation|"
+    r"ps plus|xbox|game pass|linkedin|audible|tapmad|gym|vpn|domain|hosting|membership|"
+    r"subscriptions?)\b", re.IGNORECASE)
+BILL_NAMES = re.compile(r"\b(loan|emi|instal?lments?|insurance|committee|fees?)\b", re.IGNORECASE)
+
+
+def recurring_key(df) -> pd.Series:
+    """Identity of a repeating charge: category + description, or + amount without one."""
+    desc = df["description"].str.strip().str.lower()
+    amount = "≈" + df["amount"].round(0).astype(int).astype(str)
+    return df["category"] + "|" + desc.where(desc != "", amount)
+
+
+def infer_cycle(dates):
+    """Billing cycle from the median gap between charge dates; None when irregular."""
+    days = sorted(set(pd.Series(dates).dropna().dt.normalize()))
+    if len(days) < 2:
+        return None
+    gap = pd.Series(days).diff().dt.days.median()
+    for cycle, low, high in (("Weekly", 6, 8), ("Monthly", 26, 35),
+                             ("Quarterly", 80, 100), ("Yearly", 345, 385)):
+        if low <= gap <= high:
+            return cycle
+    return None
+
+
+def classify_recurring(name, category, cycle, per_month) -> str:
+    if SUBSCRIPTION_NAMES.search(name):
+        return KIND_SUBSCRIPTION
+    if category in ("Rent", "Bills & Utilities") or BILL_NAMES.search(name):
+        return KIND_BILL
+    if category in ("Food & Dining", "Transportation") or cycle in (None, "Weekly") or per_month > 1.3:
+        return KIND_HABIT
+    return KIND_SUBSCRIPTION
+
+
+def previous_price(charges, today):
+    """The old price after a recent change, or None.
+
+    Only counts a move of 2% or more in the last 60 days from a price that had
+    held steady, so bills that vary every month don't raise a notice each time.
+    """
+    charges = charges.dropna(subset=["dt"])
+    values, days = charges["amount"].tolist(), charges["dt"].tolist()
+    start = len(values) - 1
+    while start > 0 and values[start - 1] == values[-1]:
+        start -= 1
+    if start < 1 or days[start] < pd.Timestamp(today) - pd.Timedelta(days=60):
+        return None
+    old = values[start - 1]
+    steady = start == 1 or values[start - 2] == old
+    return old if steady and old > 0 and abs(values[-1] - old) / old >= 0.02 else None
+
+
+def detect_recurring(df, min_months: int = 3, max_cv: float = 0.15, today=None) -> pd.DataFrame:
+    """Find repeating charges (rent, subscriptions, bills).
+
+    A charge is recurring when the same category + description (or, with no
+    description, the same exact amount) shows up in at least `min_months`
+    different months and its amount is stable: coefficient of variation <= max_cv,
+    or a once-a-month charge that only stepped between a few prices. Known
+    subscription names and yearly charges need just two.
+    """
+    cols = ["Name", "Category", "Typical amount", "Months seen", "Last charged", "Yearly cost",
+            "Active", "Cycle", "Kind", "Previous amount", "key"]
+    work = df[df["is_spend"] & df["period"].notna()].copy() if df is not None and not df.empty else None
+    if work is None or work.empty:
+        return pd.DataFrame(columns=cols)
+    work["key"] = recurring_key(work)
+    now = pd.Timestamp(today if today is not None else pkt_now().date())
+    rows = []
+    for key, grp in work.groupby("key"):
+        months_seen = grp["period"].nunique()
+        if months_seen < 2:
+            continue
+        category = grp["category"].iloc[-1]
+        described = grp["description"].iloc[-1].strip()
+        name = described or category
+        per_month = len(grp) / months_seen
+        cycle = infer_cycle(grp["dt"])
+        known = bool(described) and (cycle == "Yearly" or bool(SUBSCRIPTION_NAMES.search(name)))
+        if months_seen < (2 if known else min_months):
+            continue
+        amounts = grp["amount"]
+        mean = amounts.mean()
+        if mean <= 0:
+            continue
+        once = per_month <= 1.3
+        stable = amounts.std(ddof=0) / mean <= max_cv
+        stepped = bool(described) and once and amounts.round(2).nunique() <= len(grp) // 2
+        if not (stable or stepped):
+            continue
+        typical = float(amounts.iloc[-1] if once else amounts.median())
+        if cycle:
+            per_year = CHARGES_PER_YEAR[cycle]
+        else:
+            span = (grp["period"].max() - grp["period"].min()).n + 1
+            per_year = len(grp) / span * 12
+        last = grp["dt"].max()
+        quiet_days = max(45, 1.5 * 365 / CHARGES_PER_YEAR.get(cycle, 12))
+        rows.append({
+            "Name": name,
+            "Category": category,
+            "Typical amount": typical,
+            "Months seen": int(months_seen),
+            "Last charged": last.date() if pd.notna(last) else None,
+            "Yearly cost": round(typical * per_year, 2),
+            "Active": bool(pd.notna(last) and last >= now - pd.Timedelta(days=quiet_days)),
+            "Cycle": cycle or "Irregular",
+            "Kind": classify_recurring(name, category, cycle, per_month),
+            "Previous amount": previous_price(grp, now) if once else None,
+            "key": key,
+        })
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    return pd.DataFrame(rows, columns=cols).sort_values("Yearly cost", ascending=False).reset_index(drop=True)
+
+
+def parse_day(value):
+    """ISO text -> date, or None."""
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
+def due_dates(anchor, cycle, start, end) -> list:
+    """Every due date in [start, end], counting forward from `anchor`.
+
+    Each date is computed from the anchor, so a charge on the 31st goes
+    Jan 31 -> Feb 28 -> Mar 31 instead of sticking to the 28th.
+    """
+    if anchor is None or cycle not in CYCLES:
+        return []
+    found, k = [], 0
+    while True:
+        if cycle == "Weekly":
+            due = anchor + timedelta(days=7 * k)
+        else:
+            months = anchor.month - 1 + CYCLE_MONTHS[cycle] * k
+            year, month = anchor.year + months // 12, months % 12 + 1
+            due = date(year, month, min(anchor.day, days_in_month(year, month)))
+        if due > end:
+            return found
+        if due >= start:
+            found.append(due)
+        k += 1
+
+
+def matching_charges(df, item) -> pd.DataFrame:
+    """Ledger rows paying for a saved subscription: same detected key, or its name in the description."""
+    spend = df[df["is_spend"] & (df["category"] == item["category"])]
+    if spend.empty:
+        return spend
+    named = spend["description"].str.contains(
+        rf"(?<!\w){re.escape(item['name'])}(?!\w)", case=False, regex=True)
+    return spend[named | (recurring_key(spend) == item.get("key"))]
+
+
+def build_commitments(df, saved=(), today=None) -> list:
+    """Saved subscriptions merged with detected ones, one dict per charge.
+
+    state: "active", "cancelled" or "hidden" (set by the user), "stopped"
+    (detected, but not charged lately).
+    """
+    today = today or pkt_now().date()
+    items, claimed = [], set()
+    for entry in saved or []:
+        if not entry.get("name") or entry.get("cycle") not in CYCLES:
+            continue
+        item = {"name": str(entry["name"]), "category": entry.get("category") or "Other",
+                "kind": entry.get("kind") or KIND_SUBSCRIPTION, "cycle": entry["cycle"],
+                "amount": float(to_currency(entry.get("amount"))), "anchor": parse_day(entry.get("anchor")),
+                "state": entry.get("state") or "active", "key": entry.get("key"),
+                "page_id": entry.get("page_id"), "updated": entry.get("updated"),
+                "cancelled_on": entry.get("cancelled_on")}
+        charges = matching_charges(df, item)
+        claimed |= set(recurring_key(charges)) if not charges.empty else set()
+        claimed.add(item["key"])
+        dated = charges.dropna(subset=["dt"])
+        item["last_charged"] = dated["dt"].max().date() if not dated.empty else None
+        item["previous"] = previous_price(dated, today)
+        updated = parse_day(item["updated"])
+        if item["last_charged"] and updated and item["last_charged"] > updated:
+            latest = float(dated["amount"].iloc[-1])
+            first_since_saving = (dated["dt"] > pd.Timestamp(updated)).sum() == 1
+            if first_since_saving and abs(latest - item["amount"]) >= 0.02 * item["amount"] > 0:
+                item["previous"] = item["amount"]
+            item["amount"] = latest
+        cancelled = parse_day(item["cancelled_on"])
+        item["charged_after_cancel"] = bool(item["state"] == "cancelled" and cancelled
+                                            and item["last_charged"] and item["last_charged"] > cancelled)
+        item["yearly"] = round(item["amount"] * CHARGES_PER_YEAR[item["cycle"]], 2)
+        items.append(item)
+
+    for row in detect_recurring(df, today=today).to_dict("records"):
+        if row["key"] in claimed:
+            continue
+        previous = row["Previous amount"]
+        items.append({
+            "name": row["Name"], "category": row["Category"], "kind": row["Kind"], "cycle": row["Cycle"],
+            "amount": row["Typical amount"], "anchor": row["Last charged"],
+            "state": "active" if row["Active"] else "stopped", "key": row["key"], "page_id": None,
+            "last_charged": row["Last charged"], "yearly": row["Yearly cost"],
+            "previous": previous if pd.notna(previous) else None, "charged_after_cancel": False,
+        })
+    for item in items:
+        upcoming = due_dates(item["anchor"], item["cycle"], today, today + timedelta(days=370))
+        item["next_due"] = next((d for d in upcoming if not is_paid(item, d)), None)
+    return sorted(items, key=lambda i: -i["yearly"])
+
+
+def is_paid(item, due) -> bool:
+    """True when the last logged charge covers `due` (allowing it to land a little early)."""
+    early = timedelta(days=3 if item["cycle"] == "Weekly" else 7)
+    return bool(item.get("last_charged") and item["last_charged"] >= due - early)
+
+
+def active_commitments(commitments) -> list:
+    return [c for c in commitments or [] if c["state"] == "active" and c["kind"] != KIND_HABIT]
+
+
+def charges_due(commitments, start, end) -> list:
+    """Unpaid (date, commitment) pairs between two dates, soonest first."""
+    pairs = [(due, item) for item in active_commitments(commitments)
+             for due in due_dates(item["anchor"], item["cycle"], start, end) if not is_paid(item, due)]
+    return sorted(pairs, key=lambda p: (p[0], p[1]["name"]))
+
+
+def fixed_mask(df, commitments) -> pd.Series:
+    """Living costs that are fixed commitments; rent always counts."""
+    fixed = df["is_spend"] & (df["category"] == "Rent")
+    for item in active_commitments(commitments):
+        fixed |= df.index.isin(matching_charges(df, item).index)
+    return fixed
+
+
+def month_bounds(period):
+    return date(period.year, period.month, 1), date(period.year, period.month, days_in_month(period.year, period.month))
+
+
+def project_variable(spent, typical_month, pace) -> float:
+    """Month-end day-to-day spending from what's spent so far.
+
+    The remaining days run at a blend of this month's rate and a typical month.
+    Early on the typical month dominates, so one big shop on day 2 doesn't turn
+    into a huge forecast.
+    """
+    if pace <= 0:
+        return float(typical_month)
+    run_rate = spent / pace
+    rate = pace * run_rate + (1 - pace) * typical_month if typical_month > 0 else run_rate
+    return spent + (1 - pace) * rate
+
+
+def forecast_period(df, period, today=None, commitments=None) -> dict:
+    """Month-end living-cost forecast.
+
+    Fixed charges already paid + fixed charges still due + day-to-day spending
+    projected to month-end. Compared with the average of the 3 months before
+    `period`; the daily allowance is what keeps the month at that average.
+    """
+    today = today or pkt_now().date()
+    info = pace_info(period.year, period.month, today=today)
+    if commitments is None:
+        commitments = build_commitments(df, today=today)
+    spend = df[df["is_spend"]]
+    fixed = fixed_mask(df, commitments)[df["is_spend"]]
+    spent = float(spend.loc[spend["period"] == period, "amount"].sum())
+    past = [period - k for k in (1, 2, 3) if (spend["period"] == period - k).any()]
+    in_past = spend["period"].isin(past)
+    baseline = float(spend.loc[in_past, "amount"].sum()) / len(past) if past else 0.0
+    typical_variable = float(spend.loc[in_past & ~fixed, "amount"].sum()) / len(past) if past else 0.0
+    variable = float(spend.loc[(spend["period"] == period) & ~fixed, "amount"].sum())
+    elapsed, still_due, allowance, days_left = info["days_elapsed"], 0.0, None, 0
+    if info["is_current_month"]:
+        days_left = info["days_in_month"] - elapsed
+        still_due = sum(item["amount"] for _, item in charges_due(commitments, *month_bounds(period)))
+        projected = (spent - variable) + still_due + project_variable(
+            variable, typical_variable, info["pace_ratio"])
+        if days_left > 0 and baseline > 0:
+            allowance = max(baseline - spent - still_due, 0.0) / days_left
+    else:
+        projected = spent if info["pace_ratio"] >= 1.0 else None
+    return {
+        "spent": round(spent, 2),
+        "projected": round(projected, 2) if projected is not None else None,
+        "still_due": round(still_due, 2),
+        "baseline": round(baseline, 2),
+        "baseline_months": len(past),
+        "daily_burn": round(variable / elapsed, 2) if elapsed else 0.0,
+        "days_elapsed": elapsed,
+        "days_in_month": info["days_in_month"],
+        "days_left": days_left,
+        "daily_allowance": round(allowance, 2) if allowance is not None else None,
+        "is_current_month": info["is_current_month"],
+        "vs_baseline": (projected - baseline) / baseline if projected is not None and baseline > 0 else None,
+    }
+
+
+def project_buckets(df, period, actuals, commitments, today=None) -> dict:
+    """Projected month-end total per bucket.
+
+    Savings and investments are one-off transfers, so they stay at their actual.
+    """
+    today = today or pkt_now().date()
+    info = pace_info(period.year, period.month, today=today)
+    result = {bucket: _to_float(actuals.get(bucket)) for bucket in BUCKET_CATEGORIES}
+    if not info["is_current_month"]:
+        return result
+    fixed = fixed_mask(df, commitments)
+    due = charges_due(commitments, *month_bounds(period))
+    past = [period - k for k in (1, 2, 3) if (df["is_spend"] & (df["period"] == period - k)).any()]
+    for bucket, cats in BUCKET_CATEGORIES.items():
+        if bucket in SAVING_BUCKETS:
+            continue
+        day_to_day = df[df["is_spend"] & df["category"].isin(cats) & ~fixed]
+        variable = float(day_to_day.loc[day_to_day["period"] == period, "amount"].sum())
+        typical = float(day_to_day.loc[day_to_day["period"].isin(past), "amount"].sum()) / max(len(past), 1)
+        result[bucket] += (project_variable(variable, typical, info["pace_ratio"]) - variable
+                           + sum(i["amount"] for _, i in due if i["category"] in cats))
+    return result
+
+
+def usual_amount(amounts) -> float:
+    """Median of the months that had any income; 0 when none did."""
+    amounts = [float(a) for a in amounts if a > 0]
+    return float(pd.Series(amounts).median()) if amounts else 0.0
+
+
+def left_to_spend(df, period, commitments, allocations, today=None, base="salary"):
+    """What's free to spend for the rest of the current month; None for other months.
+
+    Income (or the usual income, until this month's arrives) minus what's spent,
+    saved and invested, minus charges still due, minus what the income split
+    still wants moved into savings and investments (the same shortfall the Budget
+    page shows, so `base` decides which income the split applies to).
+    """
+    today = today or pkt_now().date()
+    if (today.year, today.month) != (period.year, period.month):
+        return None
+    cash = monthly_cashflow(df)
+    row = cash.loc[period] if period in cash.index else pd.Series(0.0, index=cash.columns)
+    usual = usual_amount(cash.loc[period - k, "income"] for k in (1, 2, 3) if period - k in cash.index)
+    income = max(float(row["income"]), usual)
+    if income <= 0:
+        return None
+    moved = float(row["saved"] + row["invested"])
+    month_df = df[df["period"] == period]
+    to_split = max(split_base_amount(month_df, base), usual_amount(
+        split_base_amount(df[df["period"] == period - k], base) for k in (1, 2, 3)))
+    actuals = compute_bucket_actuals(month_df)
+    to_move = sum(max(to_split * allocations[b] - float(actuals[b]), 0.0) for b in SAVING_BUCKETS)
+    due = sum(item["amount"] for _, item in charges_due(commitments, *month_bounds(period)))
+    left = income - float(row["living"]) - moved - due - to_move
+    days = days_in_month(period.year, period.month) - today.day + 1
+    return {"left": round(left, 2), "per_day": round(max(left, 0.0) / days, 2), "days": days,
+            "income": round(income, 2), "income_is_usual": float(row["income"]) < usual,
+            "spent": float(row["living"]), "due": round(due, 2), "moved": moved, "to_move": round(to_move, 2)}
+
+
+# --- Goals ---
+DAYS_PER_MONTH = 365.25 / 12
+
+
+def clean_goal_name(name) -> str:
+    return " ".join(str(name or "").replace("[", "").replace("]", "").split())
+
+
+def tag_description(description, tag) -> str:
+    """Mark a transaction as belonging to a goal, readably: "bonus [Umrah]"."""
+    return f"{(description or '').strip()} [{tag}]".strip()
+
+
+def goal_entries(df, tag) -> pd.DataFrame:
+    """Savings in and savings debits out that are tagged with a goal, as signed amounts."""
+    moves = df[((df["type"] == "Expense") & (df["category"] == "Savings")) | (df["type"] == "Savings Debit")]
+    moves = moves[moves["description"].str.contains(f"[{tag}]", case=False, regex=False)]
+    return moves.assign(signed=moves["amount"].where(moves["type"] == "Expense", -moves["amount"]))
+
+
+def goal_progress(goal, df, today=None) -> dict:
+    """Saved so far, pace, and whether the goal will make its deadline.
+
+    The balance comes from the ledger (opening amount + tagged savings - tagged
+    debits), so there is no second number to keep in sync.
+    """
+    today = today or pkt_now().date()
+    target, deadline = _to_float(goal.get("target")), parse_day(goal.get("deadline"))
+    entries = goal_entries(df, goal["tag"])
+    saved = _to_float(goal.get("opening")) + float(entries["signed"].sum())
+    remaining = max(target - saved, 0.0)
+    # Whole months, so the pace doesn't dip at the start of a month before money moves.
+    by_month = entries.groupby("period")["signed"].sum()
+    this_month = pd.Period(today, freq="M")
+    complete = [this_month - k for k in (1, 2, 3) if len(by_month) and this_month - k >= by_month.index.min()]
+    pace = float(sum(by_month.get(m, 0.0) for m in complete)) / len(complete) if complete else 0.0
+    if pace <= 0:
+        pace = max(float(by_month.get(this_month, 0.0)), 0.0)
+    finish = None
+    if remaining > 0 and pace > 0 and remaining / pace < 600:
+        finish = today + timedelta(days=round(remaining / pace * DAYS_PER_MONTH))
+    required = None
+    if deadline and remaining > 0:
+        required = remaining / max((deadline - today).days / DAYS_PER_MONTH, 1.0)
+    if remaining <= 0:
+        status = "done"
+    elif deadline and deadline < today:
+        status = "overdue"
+    elif pace <= 0:
+        status = "not started" if saved <= 0 else "paused"
+    elif deadline:
+        status = "on track" if finish and finish <= deadline else "behind"
+    else:
+        status = "in progress"
+    return {"saved": round(saved, 2), "target": target, "remaining": round(remaining, 2),
+            "ratio": safe_ratio(saved, target), "pace": round(pace, 2), "finish": finish,
+            "deadline": deadline, "required": round(required, 2) if required is not None else None,
+            "status": status}
 
 
 # ---------------------------------------------------------------------------
@@ -1200,6 +1662,23 @@ def pkr_short(value) -> str:
     return f"{sign}PKR {v:,.0f}"
 
 
+def pkr_round(value) -> str:
+    """Whole rupees, for estimates and summaries where paisa would be false precision."""
+    return f"PKR {_to_float(value):,.0f}"
+
+
+def split_row(left, right):
+    """A label and its value at opposite ends of one line, at any screen width."""
+    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+        st.markdown(left, width="content")
+        st.markdown(right, width="content")
+
+
+def kpi_columns(count):
+    """A row of headline figures: side by side, or two per row on a phone."""
+    return st.container(key="kpis").columns(count)
+
+
 def delta_pkr(current, previous, suffix=" vs last month"):
     if previous is None:
         return None
@@ -1210,8 +1689,8 @@ def delta_pkr(current, previous, suffix=" vs last month"):
 def show_chart(fig, key, height=360, unified=True):
     fig.update_layout(
         height=height,
-        margin=dict(l=8, r=8, t=56, b=8),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0, title=None),
+        margin=dict(l=8, r=8, t=44, b=8),
+        legend=dict(orientation="h", yanchor="top", y=-0.22, x=0, title=None),
         hovermode="x unified" if unified else "closest",
         title_font_size=15,
     )
@@ -1223,115 +1702,444 @@ def pkr_columns(*names):
     return {n: st.column_config.NumberColumn(f"{n} (PKR)", format="localized") for n in names}
 
 
+@dataclass
+class Context:
+    """Everything a page needs, loaded once per run."""
+    df: pd.DataFrame
+    period: pd.Period
+    today: date
+    service: object
+    commitments: list
+    goals: list
+    allocations: dict
+    split_base: str
+    split_page_id: str | None
+
+
 def render_period_picker(df):
-    """Single month selector shared by Overview, Analysis and Budget."""
+    """Single month selector shared by every monthly page."""
     current = pd.Period(pkt_now().date(), freq="M")
     periods = set(df["period"].dropna().tolist()) if not df.empty else set()
     periods.add(current)
     options = sorted(periods, reverse=True)
-    return st.selectbox(
-        "Month", options, index=options.index(current),
-        format_func=lambda p: p.strftime("%B %Y"), key="global_period",
-    )
+    if st.session_state.get("global_period") not in options:
+        st.session_state["global_period"] = current
+    return st.selectbox("Month", options, label_visibility="collapsed", format_func=lambda p: p.strftime("%B %Y"), key="global_period")
+
+
+def go_to(page):
+    st.session_state["page"] = page
 
 
 # ---------------------------------------------------------------------------
-# Tabs
+# Pages
 # ---------------------------------------------------------------------------
-def render_overview_tab(df, period):
-    st.subheader(f"{period.strftime('%B %Y')} at a glance")
+def render_overview(ctx):
+    df, period = ctx.df, ctx.period
     if df.empty:
-        st.info("No transactions recorded yet — add your first one in the ➕ Add tab.")
+        st.info("No transactions yet. Use **Add transaction** above to record your first one.")
         return
     cash = monthly_cashflow(df)
+    shown = period
+    if period not in cash.index or not cash.loc[period, ["income", "expense", "savings_debit"]].any():
+        earlier = cash.index[cash.index < period]
+        shown = earlier[-1] if len(earlier) else period
+
+    render_left_to_spend(ctx)
+    if shown != period:
+        st.caption(f"Nothing logged in {period.strftime('%B %Y')} yet. "
+                   f"The figures below are for {shown.strftime('%B %Y')}.")
+    render_kpis(cash, shown)
+
+    recent = cash[cash.index <= period].tail(12)
+    left, right = st.columns([3, 2])
+    with left, st.container(border=True):
+        st.markdown(f"**Insights · {shown.strftime('%B %Y')}**")
+        insights = build_insights(df, shown, today=ctx.today, commitments=ctx.commitments, goals=ctx.goals)
+        for icon, text in insights:
+            st.markdown(f"{icon} {text}")
+        if not insights:
+            st.caption("Not enough data for this month yet.")
+    with right:
+        render_forecast_card(ctx)
+        render_upcoming(ctx, limit=4)
+        render_goal_summary(ctx)
+    with left:
+        render_cashflow_chart(recent)
+        render_savings_rate_chart(recent)
+    render_long_term_health(df)
+
+
+def render_left_to_spend(ctx):
+    plan = left_to_spend(ctx.df, ctx.period, ctx.commitments, ctx.allocations,
+                         today=ctx.today, base=ctx.split_base)
+    if plan is None:
+        return
+    with st.container(border=True, key="hero"):
+        c1, c2 = st.columns([2, 3], vertical_alignment="center")
+        if plan["left"] >= 0:
+            c1.metric("Left to spend this month", pkr_short(plan["left"]))
+            c1.markdown(f"About **{pkr_round(plan['per_day'])}** a day for {plan['days']} days")
+        else:
+            c1.metric("Over your plan this month", pkr_short(-plan["left"]))
+            c1.markdown("Spending, bills still due and planned savings add up to more than your income.")
+        income_label = "Usual income" if plan["income_is_usual"] else "Income"
+        parts = [(income_label, plan["income"]), ("Spent", -plan["spent"]),
+                 ("Bills still due", -plan["due"]), ("Saved and invested", -plan["moved"]),
+                 ("Still to save", -plan["to_move"])]
+        with c2:
+            for label, value in parts:
+                if value or label == income_label:
+                    split_row(label, f"**{pkr_short(value)}**")
+        if plan["income_is_usual"]:
+            st.caption("This month's income isn't fully in yet, so this uses your median income "
+                       "from the last 3 months.")
+
+
+def render_kpis(cash, period):
     zero = pd.Series(0.0, index=cash.columns)
     row = cash.loc[period] if period in cash.index else zero
     prev = cash.loc[period - 1] if (period - 1) in cash.index else None
     recent = cash[cash.index <= period].tail(12)
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("💰 Income", pkr_short(row["income"]),
-              delta=delta_pkr(row["income"], prev["income"] if prev is not None else None),
-              chart_data=recent["income"].tolist(), border=True)
-    k2.metric("🛒 Living costs", pkr_short(row["living"]),
-              delta=delta_pkr(row["living"], prev["living"] if prev is not None else None),
-              delta_color="inverse", chart_data=recent["living"].tolist(), border=True,
+    versus = f" vs {(period - 1).strftime('%b')}"
+    k1, k2, k3, k4 = kpi_columns(4)
+    k1.metric("Income", pkr_short(row["income"]),
+              delta=delta_pkr(row["income"], prev["income"] if prev is not None else None, versus),
+              chart_data=recent["income"].tolist(), border=True, height="stretch")
+    k2.metric("Living costs", pkr_short(row["living"]),
+              delta=delta_pkr(row["living"], prev["living"] if prev is not None else None, versus),
+              delta_color="inverse", chart_data=recent["living"].tolist(), border=True, height="stretch",
               help="Expenses excluding money moved to Savings or investments.")
-    k3.metric("💵 Net cash flow", pkr_short(row["net"]),
-              delta=delta_pkr(row["net"], prev["net"] if prev is not None else None),
-              chart_data=recent["net"].tolist(), border=True,
+    k3.metric("Net cash flow", pkr_short(row["net"]),
+              delta=delta_pkr(row["net"], prev["net"] if prev is not None else None, versus),
+              chart_data=recent["net"].tolist(), border=True, height="stretch",
               help="Income minus all expenses (including savings and investment transfers).")
     rate = row["savings_rate"]
     prev_rate = prev["savings_rate"] if prev is not None else None
-    k4.metric("🏦 Savings rate", f"{rate * 100:.1f}%" if pd.notna(rate) else "—",
-              delta=(f"{(rate - prev_rate) * 100:+.1f} pts vs last month"
+    k4.metric("Savings rate", f"{rate * 100:.1f}%" if pd.notna(rate) else "—",
+              delta=(f"{(rate - prev_rate) * 100:+.1f} pts{versus}"
                      if pd.notna(rate) and prev_rate is not None and pd.notna(prev_rate) else None),
-              chart_data=recent["savings_rate"].fillna(0).mul(100).tolist(), border=True,
+              chart_data=recent["savings_rate"].fillna(0).mul(100).tolist(), border=True, height="stretch",
               help=f"(Savings − Savings Debits) ÷ Income. Target {DEFAULT_SAVINGS_RATE_TARGET * 100:.0f}%.")
 
-    insights = build_insights(df, period)
+
+def render_upcoming(ctx, limit=None):
+    """Charges due in the next 30 days, including any from the past week not logged yet."""
+    due = charges_due(ctx.commitments, ctx.today - timedelta(days=7), ctx.today + timedelta(days=30))
     with st.container(border=True):
-        st.markdown("**💡 Insights**")
-        if insights:
-            for icon, text in insights:
-                st.markdown(f"{icon} {text}")
+        st.markdown("**Due in the next 30 days**")
+        if not due:
+            st.caption("No upcoming charges found.")
+            return
+        for day, item in due[:limit]:
+            when = (f":orange[{day:%d %b} · not logged]" if day < ctx.today
+                    else "today" if day == ctx.today else f"{day:%d %b}")
+            split_row(f"{item['name']} :small[· {when}]", f"**{pkr_short(item['amount'])}**")
+        more = f" · {len(due) - limit} more" if limit and len(due) > limit else ""
+        st.caption(f"Total {pkr_round(sum(i['amount'] for _, i in due))}{more}")
+        if limit:
+            st.button("See all subscriptions", key="to_subs", on_click=go_to, args=("Subscriptions",))
+
+
+def render_goal_summary(ctx):
+    with st.container(border=True):
+        st.markdown("**Goals**")
+        for goal in ctx.goals[:3]:
+            p = goal_progress(goal, ctx.df, today=ctx.today)
+            st.progress(min(max(p["ratio"], 0.0), 1.0), text=f"{goal['name']} · {p['ratio'] * 100:.0f}%")
+        if not ctx.goals:
+            st.caption("Save towards something specific and see when you'll get there.")
+        st.button("See goals" if ctx.goals else "Set a goal", key="to_goals", on_click=go_to, args=("Goals",))
+
+
+def render_cashflow_chart(recent):
+    if recent.empty:
+        return
+    labels = [p.strftime("%b %y") for p in recent.index]
+    fig = go.Figure()
+    fig.add_bar(x=labels, y=recent["income"], name="Income", marker_color=COLORS["income"])
+    fig.add_bar(x=labels, y=recent["living"], name="Living costs", marker_color=COLORS["living"])
+    fig.add_bar(x=labels, y=recent["saved"] + recent["invested"], name="Saved + invested",
+                marker_color=COLORS["saved"])
+    fig.add_scatter(x=labels, y=recent["net"], name="Net", mode="lines+markers",
+                    line=dict(color=COLORS["net"], width=3))
+    fig.update_layout(title="Cash flow, last 12 months", barmode="group", yaxis_tickformat="~s")
+    show_chart(fig, "ov_cashflow", height=420)
+
+
+def render_forecast_card(ctx):
+    fc = forecast_period(ctx.df, ctx.period, today=ctx.today, commitments=ctx.commitments)
+    versus = (f"{fc['vs_baseline'] * 100:+.0f}% vs {fc['baseline_months']}-month average"
+              if fc["vs_baseline"] is not None else None)
+    with st.container(border=True):
+        if fc["is_current_month"]:
+            st.metric("Month-end forecast, living costs", pkr_short(fc["projected"]),
+                      delta=versus, delta_color="inverse",
+                      help="Fixed charges paid and still due, plus your day-to-day spending carried "
+                           "to month-end. Early in the month it leans on your recent average.")
+            st.progress(fc["days_elapsed"] / fc["days_in_month"],
+                        text=f"Day {fc['days_elapsed']} of {fc['days_in_month']}")
+            a, b = st.columns(2)
+            a.metric("Day-to-day, per day", pkr_short(fc["daily_burn"]), help="Excludes fixed charges.")
+            b.metric("To match average",
+                     f"{pkr_short(fc['daily_allowance'])}/day" if fc["daily_allowance"] is not None else "—",
+                     help="Daily spending that keeps the month at your recent average, after bills still due.")
         else:
-            st.caption("Not enough data for this month yet.")
+            st.metric("Final living costs", pkr_short(fc["spent"]), delta=versus, delta_color="inverse")
 
-    c1, c2 = st.columns([3, 2])
-    with c1:
-        if not recent.empty:
-            labels = [p.strftime("%b %y") for p in recent.index]
-            fig = go.Figure()
-            fig.add_bar(x=labels, y=recent["income"], name="Income", marker_color=COLORS["income"])
-            fig.add_bar(x=labels, y=recent["living"], name="Living costs", marker_color=COLORS["living"])
-            fig.add_bar(x=labels, y=recent["saved"] + recent["invested"], name="Saved + invested",
-                        marker_color=COLORS["saved"])
-            fig.add_scatter(x=labels, y=recent["net"], name="Net cash flow", mode="lines+markers",
-                            line=dict(color=COLORS["net"], width=3))
-            fig.update_layout(title="Cash flow — last 12 months", barmode="group",
-                              yaxis_tickprefix="PKR ", yaxis_tickformat="~s")
-            show_chart(fig, "ov_cashflow")
-    with c2:
-        fc = forecast_period(df, period)
-        with st.container(border=True):
-            st.markdown("**🔮 Month-end forecast**")
-            if fc["is_current_month"]:
-                st.metric("Projected living costs", format_pkr(fc["projected"]),
-                          delta=(f"{fc['vs_baseline'] * 100:+.0f}% vs {fc['baseline_months']}-mo avg"
-                                 if fc["vs_baseline"] is not None else None),
-                          delta_color="inverse")
-                st.progress(min(fc["days_elapsed"] / fc["days_in_month"], 1.0),
-                            text=f"Day {fc['days_elapsed']} of {fc['days_in_month']}")
-                a, b = st.columns(2)
-                a.metric("Daily burn", pkr_short(fc["daily_burn"]))
-                b.metric("Daily allowance",
-                         pkr_short(fc["daily_allowance"]) if fc["daily_allowance"] is not None else "—",
-                         help="Daily spend that keeps the month at your recent average.")
-            elif fc["projected"] is not None:
-                st.metric("Final living costs", format_pkr(fc["spent"]),
-                          delta=(f"{fc['vs_baseline'] * 100:+.0f}% vs prior {fc['baseline_months']}-mo avg"
-                                 if fc["vs_baseline"] is not None else None),
-                          delta_color="inverse")
+
+def render_savings_rate_chart(recent):
+    rates = recent["savings_rate"].dropna()
+    if rates.empty:
+        return
+    fig = go.Figure()
+    fig.add_scatter(x=[p.strftime("%b %y") for p in rates.index], y=rates * 100,
+                    mode="lines+markers", name="Savings rate", line=dict(color=COLORS["saved"], width=3))
+    fig.add_hline(y=DEFAULT_SAVINGS_RATE_TARGET * 100, line_dash="dash",
+                  line_color=COLORS["target"], annotation_text="target")
+    fig.update_layout(title="Savings rate", yaxis_ticksuffix="%", showlegend=False)
+    show_chart(fig, "ov_rate", height=230)
+
+
+# --- Subscriptions page ---
+def render_subscriptions(ctx):
+    active = active_commitments(ctx.commitments)
+    subs = [c for c in active if c["kind"] == KIND_SUBSCRIPTION]
+    bills = [c for c in active if c["kind"] == KIND_BILL]
+    yearly = sum(c["yearly"] for c in active)
+    cash = monthly_cashflow(ctx.df)
+    past_income = cash.loc[cash.index < pd.Period(ctx.today, freq="M"), "income"].tail(3)
+    income = float(past_income.mean()) if not past_income.empty else 0.0
+
+    k1, k2, k3, k4 = kpi_columns(4)
+    k1.metric("Subscriptions per month", pkr_short(sum(c["yearly"] for c in subs) / 12), border=True, height="stretch",
+              delta=f"{len(subs)} active", delta_color="off", delta_arrow="off")
+    k2.metric("Fixed bills per month", pkr_short(sum(c["yearly"] for c in bills) / 12), border=True, height="stretch",
+              delta=f"{len(bills)} active", delta_color="off", delta_arrow="off")
+    k3.metric("Committed per year", pkr_short(yearly), border=True, height="stretch",
+              delta="subscriptions and bills", delta_color="off", delta_arrow="off")
+    k4.metric("Share of income", f"{yearly / 12 / income * 100:.0f}%" if income > 0 else "—", border=True, height="stretch",
+              delta="of your 3-month average", delta_color="off", delta_arrow="off")
+
+    for item in ctx.commitments:
+        if item["charged_after_cancel"]:
+            st.warning(f"**{item['name']}** was charged on {item['last_charged']:%d %b %Y}, "
+                       f"after you marked it cancelled.")
+    for item in active:
+        if item["previous"]:
+            change = item["amount"] / item["previous"] - 1
+            extra = (item["amount"] - item["previous"]) * CHARGES_PER_YEAR.get(item["cycle"], 12)
+            st.info(f"**{item['name']}** went {'up' if change > 0 else 'down'} {abs(change) * 100:.0f}%, from "
+                    f"{pkr_round(item['previous'])} to {pkr_round(item['amount'])}. That's "
+                    f"{pkr_round(abs(extra))} {'more' if change > 0 else 'less'} a year.")
+
+    left, right = st.columns([3, 2])
+    with left:
+        head, add = st.columns([3, 2], vertical_alignment="center")
+        head.subheader("What you pay for")
+        with add.popover("Add a subscription", width="stretch"):
+            render_subscription_form(ctx, None)
+        if not active:
+            st.info("No repeating charges found yet. They show up once the same description appears "
+                    "in 3 months (2 for well-known services), or you can add one yourself.")
+        for title, group in (("Subscriptions", subs), ("Fixed bills", bills)):
+            if group:
+                st.markdown(f"**{title}**")
+                for item in group:
+                    render_commitment(ctx, item)
+    with right:
+        render_upcoming(ctx)
+        if active:
+            top = sorted(active, key=lambda c: c["yearly"])[-8:]
+            fig = px.bar(x=[c["yearly"] for c in top], y=[c["name"] for c in top], orientation="h",
+                         title="Cost per year", labels={"x": "", "y": ""})
+            fig.update_traces(marker_color=COLORS["saved"])
+            fig.update_layout(xaxis_tickformat="~s")
+            show_chart(fig, "sub_cost", height=max(220, 38 * len(top) + 70), unified=False)
+
+    ended = [c for c in ctx.commitments if c["state"] in ("cancelled", "hidden", "stopped")
+             and c["kind"] != KIND_HABIT]
+    if ended:
+        cancelled = sum(c["yearly"] for c in ended if c["state"] == "cancelled")
+        label = f"Ended or hidden ({len(ended)})"
+        with st.expander(label + (f" · cancelling saves {pkr_short(cancelled)} a year" if cancelled else "")):
+            for item in ended:
+                a, b = st.columns([4, 1], vertical_alignment="center")
+                seen = f"last charged {item['last_charged']:%d %b %Y}" if item["last_charged"] else "never logged"
+                a.markdown(f"{item['name']} · {pkr_round(item['amount'])} · {item['state']}, {seen}")
+                if item["page_id"] and b.button("Restore", key=f"restore_{item['page_id']}", width="stretch"):
+                    save_commitment(ctx, item, state="active")
+    habits = [c for c in ctx.commitments if c["kind"] == KIND_HABIT and c["state"] == "active"]
+    if habits:
+        with st.expander(f"Repeat purchases, not counted as commitments ({len(habits)})"):
+            st.dataframe(pd.DataFrame([{"Name": c["name"], "Category": c["category"], "Typical": c["amount"],
+                                        "Per year": c["yearly"]} for c in habits]),
+                         hide_index=True, column_config=pkr_columns("Typical", "Per year"))
+
+
+def render_commitment(ctx, item):
+    with st.container(border=True):
+        a, b, c = st.columns([3, 2, 2], vertical_alignment="center")
+        due = f"next {item['next_due']:%d %b %Y}" if item["next_due"] else "no fixed date"
+        a.markdown(f"**{item['name']}**  \n:small[{item['category']} · {due}]")
+        b.markdown(f"**{pkr_round(item['amount'])}**  \n:small[{item['cycle'].lower()}]")
+        with c.popover("Manage", width="stretch"):
+            render_subscription_form(ctx, item)
+            x, y = st.columns(2)
+            uid = item["page_id"] or item["key"]
+            if x.button("I cancelled this", key=f"cancel_{uid}", width="stretch"):
+                save_commitment(ctx, item, state="cancelled", cancelled_on=ctx.today.isoformat())
+            if y.button("Not recurring", key=f"hide_{uid}", width="stretch",
+                        help="Hide it here and leave it out of forecasts."):
+                save_commitment(ctx, item, state="hidden")
+
+
+def render_subscription_form(ctx, item):
+    uid = (item["page_id"] or item["key"]) if item else "new"
+    with st.form(f"sub_form_{uid}", border=False):
+        name = st.text_input("Name", item["name"] if item else "", max_chars=80,
+                             help="Charges are matched when their description contains this name.")
+        c1, c2 = st.columns(2)
+        amount = c1.number_input("Amount (PKR)", min_value=0.0, step=50.0,
+                                 value=float(item["amount"]) if item else None, placeholder="0")
+        cycle = c2.selectbox("Billed", CYCLES, index=CYCLES.index(
+            item["cycle"] if item and item["cycle"] in CYCLES else "Monthly"))
+        due = c1.date_input("Next charge", (item["next_due"] if item else None) or ctx.today)
+        kind = c2.selectbox("Kind", [KIND_SUBSCRIPTION, KIND_BILL],
+                            index=1 if item and item["kind"] == KIND_BILL else 0)
+        options = [c for c in EXPENSE_CATEGORIES if c not in NON_SPEND_CATEGORIES]
+        default = item["category"] if item and item["category"] in options else "Entertainment"
+        category = st.selectbox("Category", options, index=options.index(default))
+        if st.form_submit_button("Save", type="primary", width="stretch"):
+            if not name.strip() or not amount:
+                st.warning("Enter a name and an amount above 0.")
             else:
-                st.caption("This month hasn't started yet.")
-        rates = recent["savings_rate"].dropna()
-        if not rates.empty:
-            fig = go.Figure()
-            fig.add_scatter(x=[p.strftime("%b %y") for p in rates.index], y=rates * 100,
-                            mode="lines+markers", name="Savings rate",
-                            line=dict(color=COLORS["saved"], width=3))
-            fig.add_hline(y=DEFAULT_SAVINGS_RATE_TARGET * 100, line_dash="dash",
-                          line_color=COLORS["target"], annotation_text="target")
-            fig.update_layout(title="Savings rate trend", yaxis_ticksuffix="%", showlegend=False)
-            show_chart(fig, "ov_rate", height=260)
+                save_commitment(ctx, item or {}, name=name.strip(), amount=amount, cycle=cycle, kind=kind,
+                                anchor=due, category=category, state="active")
 
-    render_long_term_health(df)
+
+def save_commitment(ctx, item, **changes):
+    """Save a detected or edited subscription to Notion, then rerun."""
+    merged = {**item, **changes}
+    anchor = merged.get("anchor")
+    data = {k: merged.get(k) for k in ("name", "category", "kind", "amount", "state", "key", "cancelled_on")}
+    data["cycle"] = merged["cycle"] if merged["cycle"] in CYCLES else "Monthly"
+    data["anchor"] = anchor.isoformat() if anchor else None
+    data["updated"] = ctx.today.isoformat()
+    if data["state"] != "cancelled":
+        data["cancelled_on"] = None
+    if ctx.service.save_setting(SUBSCRIPTION_TYPE, data["name"], data, item.get("page_id")):
+        flash(f"{data['name']}: saved")
+        st.rerun()
+
+
+# --- Goals page ---
+GOAL_STATUS = {"done": ":green[Reached]", "on track": ":green[On track]", "behind": ":orange[Behind]",
+               "overdue": ":red[Past its date]", "paused": ":orange[Nothing added lately]",
+               "not started": ":gray[Not started]", "in progress": ":blue[In progress]"}
+
+
+def render_goals(ctx):
+    progress = [(g, goal_progress(g, ctx.df, today=ctx.today)) for g in ctx.goals]
+    head, add = st.columns([4, 2], vertical_alignment="center")
+    head.subheader("Goals")
+    with add.popover("New goal", width="stretch"):
+        render_goal_form(ctx, None)
+    if not progress:
+        st.info("No goals yet. Create one, such as an emergency fund, a trip or a laptop, then add savings to it. "
+                "You'll see the monthly amount it needs and when you'll reach it.")
+        return
+
+    needed = sum(p["required"] or 0 for _, p in progress)
+    saved = sum(p["saved"] for _, p in progress)
+    balance = float(compute_financial_health(ctx.df)["net_savings"])
+    cash = monthly_cashflow(ctx.df)
+    k1, k2, k3 = kpi_columns(3)
+    k1.metric("Saved towards goals", pkr_short(saved), border=True, height="stretch",
+              delta=f"of {pkr_short(sum(p['target'] for _, p in progress))}", delta_color="off", delta_arrow="off")
+    k2.metric("Needed per month", pkr_short(needed), border=True, height="stretch",
+              help="To reach every goal that has a date on time.")
+    k3.metric("Savings not in a goal", pkr_short(max(balance - saved, 0)), border=True, height="stretch",
+              help="Your logged savings balance minus what's in goals.")
+    past = cash[cash.index < pd.Period(ctx.today, freq="M")].tail(3)
+    usual = float((past["saved"] - past["savings_debit"]).mean()) if not past.empty else 0.0
+    if needed > 0 and needed > usual:
+        st.warning(f"Your dated goals need {pkr_round(needed)} a month. You've been saving "
+                   f"{pkr_round(usual)} a month, which is {pkr_round(needed - usual)} short.")
+
+    columns = st.columns(2)
+    for i, (goal, p) in enumerate(progress):
+        with columns[i % 2]:
+            render_goal(ctx, goal, p)
+
+
+def render_goal(ctx, goal, p):
+    with st.container(border=True):
+        split_row(f"**{goal['name']}**", GOAL_STATUS[p["status"]])
+        st.metric("Saved", pkr_short(p["saved"]), delta=f"of {pkr_short(p['target'])}",
+                  delta_color="off", delta_arrow="off", label_visibility="collapsed")
+        st.progress(min(max(p["ratio"], 0.0), 1.0), text=f"{p['ratio'] * 100:.0f}%")
+        facts = []
+        if p["deadline"]:
+            facts.append(f"Due {p['deadline']:%d %b %Y}")
+        if p["required"]:
+            facts.append(f"needs {pkr_round(p['required'])} a month")
+        if p["pace"] > 0 and p["status"] != "done":
+            facts.append(f"adding {pkr_round(p['pace'])} a month")
+        if p["finish"]:
+            facts.append(f"there by {p['finish']:%b %Y}")
+        st.caption(" · ".join(facts) or ("Fully funded." if p["status"] == "done"
+                                         else "Add money to start tracking your pace."))
+        c1, c2 = st.columns(2)
+        with c1.popover("Add money", width="stretch"), \
+                st.form(f"goal_add_{goal['page_id']}", border=False, clear_on_submit=True):
+            amount = st.number_input("Amount (PKR)", min_value=0, step=500, value=None, placeholder="0")
+            day = st.date_input("Date", ctx.today)
+            st.caption("Saved as a Savings expense tagged with this goal.")
+            if st.form_submit_button("Add", type="primary", width="stretch"):
+                if not amount:
+                    st.warning("Enter an amount above 0.")
+                elif ctx.service.save_transaction("Expense", "Savings", day, pkt_now().time(), amount,
+                                                  tag_description("", goal["tag"])):
+                    flash(f"Added {format_pkr(amount)} to {goal['name']}")
+                    st.rerun()
+        with c2.popover("Edit", width="stretch"):
+            render_goal_form(ctx, goal)
+            sure = st.checkbox("Delete this goal (its transactions stay)", key=f"goal_sure_{goal['page_id']}")
+            if st.button("Delete goal", key=f"goal_delete_{goal['page_id']}", disabled=not sure, width="stretch") \
+                    and ctx.service.delete_transaction(goal["page_id"]):
+                flash(f"Deleted {goal['name']}")
+                st.rerun()
+
+
+def render_goal_form(ctx, goal):
+    with st.form(f"goal_form_{goal['page_id'] if goal else 'new'}", border=False):
+        name = st.text_input("Name", goal["name"] if goal else "", max_chars=60, placeholder="Emergency fund")
+        target = st.number_input("Target (PKR)", min_value=0.0, step=5000.0, placeholder="0",
+                                 value=_to_float(goal["target"]) if goal else None)
+        opening = st.number_input("Already saved for it (PKR)", min_value=0.0, step=1000.0,
+                                  value=_to_float(goal.get("opening")) if goal else 0.0)
+        deadline = st.date_input("Target date (optional)", parse_day(goal.get("deadline")) if goal else None)
+        if not st.form_submit_button("Save goal", type="primary", width="stretch"):
+            return
+        name = clean_goal_name(name)
+        # The tag never changes after creation, so renaming a goal keeps its transactions.
+        tag = goal["tag"] if goal else name
+        taken = {g["tag"].lower() for g in ctx.goals if not goal or g["page_id"] != goal["page_id"]}
+        if not name or not target:
+            st.warning("Enter a name and a target above 0.")
+        elif tag.lower() in taken:
+            st.warning("You already have a goal with that name.")
+        elif ctx.service.save_setting(GOAL_TYPE, name, {
+                "name": name, "tag": tag, "target": target, "opening": opening,
+                "deadline": deadline.isoformat() if deadline else None}, goal["page_id"] if goal else None):
+            flash(f"{name}: saved")
+            st.rerun()
 
 
 def render_long_term_health(df):
     """All-time health: runway, debt-to-income, net worth (manual inputs)."""
-    with st.expander("🩺 Long-term financial health (all time)"):
+    with st.expander("Long-term financial health (all time)"):
         health = compute_financial_health(df)
         dti = debt_to_income(df)
         debt_total = total_debt_payments(df)
@@ -1362,23 +2170,20 @@ def render_long_term_health(df):
         i4.metric("💹 Mutual funds", format_pkr(totals.get("Mutual Funds", 0)))
 
 
-ANALYSIS_VIEWS = ["Categories", "Spending patterns", "Recurring", "Unusual charges", "Money flow"]
+ANALYSIS_VIEWS = ["Categories", "Spending patterns", "Unusual charges", "Money flow"]
 
 
-def render_analysis_tab(df, period):
+def render_analysis(ctx):
+    df, period = ctx.df, ctx.period
     if df.empty:
         st.info("No transactions recorded yet.")
         return
-    view = st.segmented_control("View", ANALYSIS_VIEWS, default=ANALYSIS_VIEWS[0],
-                                key="analysis_view", label_visibility="collapsed")
-    view = view or ANALYSIS_VIEWS[0]
-    if view == ANALYSIS_VIEWS[0]:
+    view = st.radio("View", ANALYSIS_VIEWS, horizontal=True, key="analysis_view", label_visibility="collapsed")
+    if view == "Categories":
         render_category_analysis(df, period)
-    elif view == ANALYSIS_VIEWS[1]:
-        render_pattern_analysis(df, period)
-    elif view == ANALYSIS_VIEWS[2]:
-        render_recurring_analysis(df)
-    elif view == ANALYSIS_VIEWS[3]:
+    elif view == "Spending patterns":
+        render_pattern_analysis(ctx)
+    elif view == "Unusual charges":
         render_anomaly_analysis(df, period)
     else:
         render_money_flow(df, period)
@@ -1392,9 +2197,11 @@ def render_category_analysis(df, period):
             st.info(f"No living costs in {period.strftime('%B %Y')}.")
         else:
             by_cat = month_spend.groupby("category")["amount"].sum().sort_values(ascending=False)
-            fig = go.Figure(go.Pie(labels=by_cat.index, values=by_cat.values, hole=0.55,
-                                   textinfo="percent", sort=False))
-            fig.update_layout(title=f"Where it went — {period.strftime('%b %Y')}",
+            fig = go.Figure(go.Pie(labels=by_cat.index, values=by_cat.values, hole=0.6,
+                                   textinfo="percent", sort=False,
+                                   marker_colors=[CATEGORY_COLORS.get(c, COLORS["target"])
+                                                  for c in by_cat.index]))
+            fig.update_layout(title=f"Where it went, {period.strftime('%b %Y')}",
                               annotations=[dict(text=pkr_short(by_cat.sum()), showarrow=False,
                                                 font_size=16)])
             show_chart(fig, "an_donut", unified=False)
@@ -1406,11 +2213,12 @@ def render_category_analysis(df, period):
                                                          value_name="Amount")
             long["Month"] = long["period"].dt.strftime("%b %y")
             fig = px.area(long, x="Month", y="Amount", color="Category",
-                          title="Living costs by category — last 12 months")
-            fig.update_layout(yaxis_tickprefix="PKR ", yaxis_tickformat="~s")
+                          color_discrete_map=CATEGORY_COLORS,
+                          title="Living costs by category, last 12 months")
+            fig.update_layout(yaxis_tickformat="~s", xaxis_title=None, yaxis_title=None)
             show_chart(fig, "an_area")
 
-    st.markdown("**📊 Biggest movers vs last month**")
+    st.markdown("**Biggest changes vs last month**")
     movers = category_movers(df, period)
     if movers.empty:
         st.caption("Need spending in this month or last month to compare.")
@@ -1437,9 +2245,10 @@ def render_category_analysis(df, period):
             show_chart(fig, "an_share", height=max(240, 34 * len(share)), unified=False)
 
 
-def render_pattern_analysis(df, period):
+def render_pattern_analysis(ctx):
+    df, period = ctx.df, ctx.period
     daily = daily_spend(df, period)
-    fc = forecast_period(df, period)
+    fc = forecast_period(df, period, today=ctx.today, commitments=ctx.commitments)
     fig = go.Figure()
     fig.add_bar(x=daily["day"], y=daily["spent"], name="Spent that day", marker_color=COLORS["living"])
     fig.add_scatter(x=daily["day"], y=daily["cumulative"], name="Running total", yaxis="y2",
@@ -1477,32 +2286,13 @@ def render_pattern_analysis(df, period):
 
     month_rows = df[(df["period"] == period) & (df["type"] == "Expense")]
     if not month_rows.empty:
-        st.markdown(f"**🔝 Largest expenses in {period.strftime('%B %Y')}**")
+        st.markdown(f"**Largest expenses in {period.strftime('%B %Y')}**")
         top = month_rows.nlargest(10, "amount")[["dt", "category", "description", "amount"]]
         st.dataframe(top.rename(columns={"dt": "Date", "category": "Category",
                                          "description": "Description", "amount": "Amount"}),
                      hide_index=True,
                      column_config={"Date": st.column_config.DateColumn(format="DD MMM YYYY"),
                                     **pkr_columns("Amount")})
-
-
-def render_recurring_analysis(df):
-    st.caption("Charges that repeat in 3+ months with a steady amount — rent, bills, subscriptions. "
-               "Matched on category + description (or exact amount when there is no description).")
-    recurring = detect_recurring(df)
-    if recurring.empty:
-        st.info("No recurring charges detected yet. Adding consistent descriptions "
-                "(e.g. “Netflix”, “Internet”) makes detection much more reliable.")
-        return
-    active = recurring[recurring["Active"]]
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Active recurring charges", len(active), border=True)
-    c2.metric("Monthly commitment", pkr_short(active["Yearly cost"].sum() / 12), border=True)
-    c3.metric("Yearly commitment", pkr_short(active["Yearly cost"].sum()), border=True)
-    st.dataframe(recurring, hide_index=True,
-                 column_config={**pkr_columns("Typical amount", "Yearly cost"),
-                                "Last charged": st.column_config.DateColumn(format="DD MMM YYYY"),
-                                "Active": st.column_config.CheckboxColumn(help="Charged in the last 45 days")})
 
 
 def render_anomaly_analysis(df, period):
@@ -1520,7 +2310,7 @@ def render_anomaly_analysis(df, period):
                          labels={"dt": "", "amount": "PKR"})
         show_chart(fig, "anom_scatter", unified=False)
     if anomalies.empty:
-        st.success("No unusual charges found. 🎉")
+        st.success("No unusual charges found.")
         return
     only_month = st.toggle(f"Only {period.strftime('%B %Y')}", key="anom_month_only")
     shown = anomalies[anomalies["period"] == period] if only_month else anomalies
@@ -1547,117 +2337,148 @@ def render_money_flow(df, period):
     show_chart(fig, "flow_sankey", height=520, unified=False)
 
 
-def render_budget_tab(df, period):
-    """Salary allocation buckets for the selected month (with rollover)."""
-    st.caption("How your salary splits across the budget buckets: "
-               + " · ".join(f"{BUCKET_EMOJIS[n]} {n} {p * 100:.0f}%" for n, p in BUDGET_ALLOCATIONS.items()))
-    month_str = period.strftime("%B %Y")
+def render_budget(ctx):
+    """Where income comes from, how it's meant to split, and how the month compares."""
+    df, period = ctx.df, ctx.period
     month_df = df[df["period"] == period]
-    if month_df.empty:
-        st.info(f"No transactions found for {month_str}.")
+    month_str = period.strftime("%B %Y")
+    render_income_sources(ctx)
+
+    st.subheader(f"Income split · {month_str}")
+    base_label = SPLIT_BASES[ctx.split_base]
+    logged = split_base_amount(month_df, ctx.split_base)
+    # The logged amount is part of the key, so recording new income refreshes the field.
+    c1, c2 = st.columns([3, 2], vertical_alignment="bottom")
+    key = f"salary_{month_str}_{ctx.split_base}_{logged:.2f}"
+    st.session_state.setdefault(key, logged)
+    amount = c1.number_input(f"Income to split (PKR) · {base_label.lower()}", min_value=0.0, step=1000.0,
+                             key=key,
+                             help="Filled in from this month's logged income. Edits here aren't saved.")
+    with c2.popover("Change the split", width="stretch"):
+        render_split_form(ctx, amount)
+    if amount <= 0:
+        st.info(f"No {'income' if ctx.split_base == 'income' else 'Salary income'} logged for {month_str} yet. "
+                "Enter an amount above to see the split.")
         return
 
-    salary_income = month_df[(month_df["type"] == "Income") & (month_df["category"] == "Salary")]["amount"].sum()
-    salary_key = f"salary_{month_str}"
-    if salary_key not in st.session_state:
-        st.session_state[salary_key] = float(to_currency(salary_income))
-    salary = st.number_input("Monthly salary (PKR)", min_value=0.0, step=1000.0, key=salary_key,
-                             help="Pre-filled from this month's Salary income. Edits stay in this session.")
-    if salary <= 0:
-        st.info("💡 Enter your monthly salary above (or record a **Salary** income for this month) "
-                "to unlock allocation stats.")
-        return
-
+    allocations = ctx.allocations
     actuals = compute_bucket_actuals(month_df)
     prev_period = period - 1
     prev_month_str = prev_period.strftime("%B %Y")
     prev_df = df[df["period"] == prev_period]
-    prev_salary = float(to_currency(
-        prev_df[(prev_df["type"] == "Income") & (prev_df["category"] == "Salary")]["amount"].sum()
-    )) if not prev_df.empty else 0.0
+    prev_amount = split_base_amount(prev_df, ctx.split_base)
 
-    with st.expander("🔁 Rollover / carryover (zero-based budgeting)"):
-        st.caption(f"Carry last month's leftover ({prev_month_str}) into this month's targets. "
-                   "Fresh start = reset · Roll = surplus adds, deficit subtracts.")
+    with st.expander("Carry over last month's leftovers"):
+        st.caption(f"Fresh start ignores {prev_month_str}. Roll over adds what was left, or takes off what you "
+                   "overspent.")
         modes = {}
-        rcols = st.columns(len(BUDGET_ALLOCATIONS))
-        for i, bname in enumerate(BUDGET_ALLOCATIONS):
+        rcols = st.columns(len(allocations))
+        for i, bname in enumerate(allocations):
             with rcols[i]:
                 modes[bname] = st.radio(
                     bname, [ROLLOVER_FRESH, ROLLOVER_ROLL],
-                    format_func=lambda m: "Fresh start" if m == ROLLOVER_FRESH else "Roll ↔",
+                    format_func=lambda m: "Fresh start" if m == ROLLOVER_FRESH else "Roll over",
                     key=f"rollover_mode_{bname}_{month_str}")
-    base_targets = {n: (to_currency(salary) * to_currency(p)).quantize(CENT, rounding=ROUND_HALF_UP)
-                    for n, p in BUDGET_ALLOCATIONS.items()}
-    if prev_salary > 0:
-        prev_targets = {n: (to_currency(prev_salary) * to_currency(p)).quantize(CENT, rounding=ROUND_HALF_UP)
-                        for n, p in BUDGET_ALLOCATIONS.items()}
-        adjustments = compute_carryover_adjustments(compute_bucket_actuals(prev_df), prev_targets, modes)
-    else:
-        adjustments = {n: Decimal("0.00") for n in BUDGET_ALLOCATIONS}
-        if any(m == ROLLOVER_ROLL for m in modes.values()):
-            st.caption(f"⚠️ No Salary income found for {prev_month_str} — rollover needs last month's salary.")
-    effective_targets = apply_carryover(base_targets, adjustments)
 
-    spent_total = sum((_to_float(v) for v in actuals.values()), 0.0)
-    target_total = sum((_to_float(v) for v in effective_targets.values()), 0.0)
-    over = [n for n in BUDGET_ALLOCATIONS if _to_float(actuals.get(n)) > _to_float(effective_targets[n]) > 0]
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("💰 Salary", pkr_short(salary), border=True)
-    k2.metric("💸 Allocated so far", pkr_short(spent_total), border=True)
-    k3.metric("🧮 Utilisation", f"{safe_ratio(spent_total, target_total) * 100:.1f}%", border=True)
-    k4.metric("🚦 Buckets over", f"{len(over)} / {len(BUDGET_ALLOCATIONS)}", border=True,
+    def targets_for(value):
+        return {n: to_currency(to_currency(value) * to_currency(p)) for n, p in allocations.items()}
+
+    if prev_amount > 0:
+        adjustments = compute_carryover_adjustments(
+            compute_bucket_actuals(prev_df), targets_for(prev_amount), modes)
+    else:
+        adjustments = {n: Decimal("0.00") for n in allocations}
+        if ROLLOVER_ROLL in modes.values():
+            st.caption(f"Nothing to roll over: no income logged for {prev_month_str}.")
+    targets = apply_carryover(targets_for(amount), adjustments)
+    projected = project_buckets(df, period, actuals, ctx.commitments, today=ctx.today)
+    current = (ctx.today.year, ctx.today.month) == (period.year, period.month)
+
+    spent_total = sum(_to_float(v) for v in actuals.values())
+    target_total = sum(_to_float(v) for v in targets.values())
+    over = [n for n in allocations if n not in SAVING_BUCKETS
+            and _to_float(actuals[n]) > _to_float(targets[n])]
+    k1, k2, k3 = kpi_columns(3)
+    k1.metric("Used so far", pkr_short(spent_total), border=True, height="stretch",
+              delta=f"{safe_ratio(spent_total, target_total) * 100:.0f}% of the plan",
+              delta_color="off", delta_arrow="off")
+    k2.metric("Not used yet", pkr_short(target_total - spent_total), border=True, height="stretch")
+    k3.metric("Buckets over", f"{len(over)} of {len(allocations)}", border=True, height="stretch",
               delta=", ".join(over) if over else "all within target",
               delta_color="inverse" if over else "normal", delta_arrow="off")
 
-    names = list(BUDGET_ALLOCATIONS)
-    fig = go.Figure()
-    fig.add_bar(y=names, x=[_to_float(effective_targets[n]) for n in names], name="Target",
-                orientation="h", marker_color="#D5DEE8")
-    fig.add_bar(y=names, x=[_to_float(actuals.get(n)) for n in names], name="Actual", orientation="h",
-                marker_color=[COLORS["expense"] if n in over else COLORS["saved"] for n in names])
-    fig.update_layout(title="Target vs actual by bucket", barmode="overlay",
-                      xaxis_tickprefix="PKR ", xaxis_tickformat="~s", yaxis_autorange="reversed")
-    fig.update_traces(selector=dict(name="Actual"), width=0.45)
-    show_chart(fig, "bud_bars", height=300, unified=False)
+    for name, pct in allocations.items():
+        render_bucket_progress(name, pct, targets[name], actuals[name], projected[name] if current else None)
+        if adjustments.get(name):
+            st.caption(f"{name} includes {format_pkr(adjustments[name])} carried from {prev_month_str}.")
 
-    for name, pct in BUDGET_ALLOCATIONS.items():
-        adj = adjustments.get(name, Decimal("0.00"))
-        if adj != 0:
-            st.caption(f"🔁 {name}: {format_pkr(adj)} carried from {prev_month_str}")
-        render_bucket_progress(name, pct, float(effective_targets[name]), actuals.get(name, Decimal("0.00")),
-                               year=period.year, month=period.month)
-
-    st.subheader("📋 Allocation breakdown")
-    alloc_frame = build_allocation_frame(salary, actuals)
-    if any(adjustments.get(n, 0) != 0 for n in BUDGET_ALLOCATIONS):
-        for idx, row in alloc_frame.iterrows():
-            adj = float(to_currency(adjustments.get(row["Bucket"], 0)))
-            alloc_frame.at[idx, "Target (PKR)"] = row["Target (PKR)"] + adj
-            alloc_frame.at[idx, "Remaining (PKR)"] = alloc_frame.at[idx, "Target (PKR)"] - row["Actual (PKR)"]
-            tgt = alloc_frame.at[idx, "Target (PKR)"]
-            alloc_frame.at[idx, "Utilized"] = (
-                f"{safe_ratio(row['Actual (PKR)'], tgt) * 100:.1f}%" if tgt > 0 else "—")
-        st.caption("Targets include the rollover adjustments above.")
-    st.dataframe(alloc_frame, hide_index=True,
-                 column_config=pkr_columns("Target (PKR)", "Actual (PKR)", "Remaining (PKR)"))
-
-    with st.expander("🗂️ What counts in each bucket"):
+    with st.expander("Table and what counts in each bucket"):
+        frame = build_allocation_frame(amount, actuals, allocations, targets)
+        st.dataframe(frame, hide_index=True, column_config={
+            c: st.column_config.NumberColumn(c, format="localized")
+            for c in ("Target (PKR)", "Actual (PKR)", "Remaining (PKR)")})
         for name, cats in BUCKET_CATEGORIES.items():
-            cat_df = month_df[(month_df["type"] == "Expense") & (month_df["category"].isin(cats))]
-            st.markdown(f"**{BUCKET_EMOJIS.get(name, '🎯')} {name}** — {', '.join(cats)}")
+            totals = month_df[(month_df["type"] == "Expense") & month_df["category"].isin(cats)] \
+                .groupby("category")["amount"].sum().sort_values(ascending=False)
+            spent = ", ".join(f"{c} {format_pkr(v)}" for c, v in totals.items()) or "nothing yet"
+            st.markdown(f"**{name}** ({', '.join(cats)}): {spent}")
             if name == "Savings":
-                debits = month_df[month_df["type"] == "Savings Debit"]["amount"].sum()
-                st.caption(f"Savings Debits this month: {format_pkr(debits)}")
-            if cat_df.empty:
-                st.caption("No spending in this bucket yet.")
-            else:
-                cat_totals = cat_df.groupby("category")["amount"].sum().reset_index().sort_values(
-                    "amount", ascending=False)
-                st.dataframe(cat_totals, hide_index=True, column_config=pkr_columns("amount"))
+                debits = month_df.loc[month_df["type"] == "Savings Debit", "amount"].sum()
+                st.caption(f"Minus savings debits this month: {format_pkr(debits)}")
 
 
-def render_transactions_tab(df, notion_service):
+def render_income_sources(ctx):
+    st.subheader("Income sources")
+    sources = income_by_source(ctx.df, ctx.period)
+    if sources.empty:
+        st.caption("No income logged in this month or the three before it.")
+        return
+    c1, c2 = st.columns(2)
+    with c1:
+        sources["Share"] *= 100
+        st.dataframe(sources, hide_index=True, column_config={
+            **pkr_columns("This month", "3-month average"),
+            "Share": st.column_config.ProgressColumn("Share", format="%.0f%%", min_value=0, max_value=100,
+                                                     color="#2E9E6B")})
+        top = sources.iloc[0]
+        if len(sources) > 1 and top["Share"] >= 80:
+            st.caption(f"{top['Source']} makes up {top['Share']:.0f}% of this month's income.")
+    with c2:
+        income = ctx.df[(ctx.df["type"] == "Income") & (ctx.df["period"] <= ctx.period)
+                        & (ctx.df["period"] > ctx.period - 12)]
+        by_month = income.pivot_table(index="period", columns="category", values="amount",
+                                      aggfunc="sum", fill_value=0.0)
+        if not by_month.empty:
+            by_month = by_month.reindex(pd.period_range(by_month.index.min(), ctx.period, freq="M"), fill_value=0.0)
+            fig = go.Figure()
+            for i, source in enumerate(by_month.sum().sort_values(ascending=False).index):
+                fig.add_bar(x=[p.strftime("%b %y") for p in by_month.index], y=by_month[source], name=source,
+                            marker_color=SERIES_COLORS[i % len(SERIES_COLORS)])
+            fig.update_layout(title="Income by source, last 12 months", barmode="stack", yaxis_tickformat="~s")
+            show_chart(fig, "bud_income", height=300)
+
+
+def render_split_form(ctx, amount):
+    with st.form("split_form", border=False):
+        base = st.radio("Split", list(SPLIT_BASES), format_func=SPLIT_BASES.get, horizontal=True,
+                        index=list(SPLIT_BASES).index(ctx.split_base))
+        shares = {}
+        for name, pct in ctx.allocations.items():
+            shares[name] = int(st.number_input(
+                f"{name} (%)", 0, 100, round(pct * 100), step=1,
+                help=f"{', '.join(BUCKET_CATEGORIES[name])}. Now {pkr_round(amount * pct)}."))
+        if st.form_submit_button("Save split", type="primary", width="stretch"):
+            total = sum(shares.values())
+            if not valid_shares(shares):
+                st.warning(f"The shares add up to {total}%. They need to total 100%.")
+            elif ctx.service.save_setting(SPLIT_TYPE, "Income split", {"shares": shares, "base": base},
+                                          ctx.split_page_id):
+                flash("Income split saved")
+                st.rerun()
+
+
+def render_transactions(ctx):
+    df, notion_service = ctx.df, ctx.service
     if df.empty:
         st.info("No transactions recorded yet.")
         return
@@ -1672,7 +2493,10 @@ def render_transactions_tab(df, notion_service):
             types = st.multiselect("Type", ["Expense", "Income", "Savings Debit"], key="tx_types",
                                    placeholder="All types")
         with f2:
-            categories = st.multiselect("Category", sorted(df["category"].unique().tolist()),
+            known = sorted(df["category"].unique().tolist())
+            if "tx_cats" in st.session_state:  # a kept filter may name a category that's gone
+                st.session_state["tx_cats"] = [c for c in st.session_state["tx_cats"] if c in known]
+            categories = st.multiselect("Category", known,
                                         key="tx_cats", placeholder="All categories")
             max_amount = float(df["amount"].max()) if df["amount"].max() > 0 else 1.0
             amount_range = st.slider("Amount (PKR)", 0.0, max_amount, (0.0, max_amount))
@@ -1714,7 +2538,7 @@ def render_transactions_tab(df, notion_service):
     st.dataframe(table, hide_index=True, height=420,
                  column_config={"Date": st.column_config.DateColumn(format="DD MMM YYYY"),
                                 **pkr_columns("Amount")})
-    st.download_button("⬇️ Download as CSV", table.to_csv(index=False).encode("utf-8"),
+    st.download_button("Download as CSV", table.to_csv(index=False).encode("utf-8"),
                        file_name=f"hexz_transactions_{pkt_now():%Y%m%d}.csv", mime="text/csv",
                        key="tx_csv")
 
@@ -1734,7 +2558,7 @@ def render_transactions_tab(df, notion_service):
                          labels={"x": "PKR", "y": ""})
             show_chart(fig, "tx_cat_chart", height=300, unified=False)
 
-    with st.expander("🗑️ Delete a transaction"):
+    with st.expander("Delete a transaction"):
         if filtered.empty:
             st.caption("No transactions match the filters.")
         else:
@@ -1748,18 +2572,20 @@ def render_transactions_tab(df, notion_service):
             target = st.selectbox("Transaction", options, format_func=lambda i: labels.get(i, i),
                                   key="tx_delete_target")
             confirm = st.checkbox("Yes, archive this transaction in Notion", key="tx_delete_confirm")
-            if st.button("🗑 Delete", type="primary", disabled=not confirm, key="tx_delete_btn"):
+            if st.button("Delete", disabled=not confirm, key="tx_delete_btn"):
                 if notion_service.delete_transaction(target):
-                    st.success("Transaction deleted.")
-                    time.sleep(0.8)
+                    flash("Transaction deleted")
                     st.rerun()
 
 
-def render_year_tab(df):
+def render_year(ctx):
+    df = ctx.df
     years = sorted({int(y) for y in df["year"].dropna().unique()}, reverse=True) if not df.empty else []
     if not years:
         st.info("No dated transactions yet — the yearly review needs transaction dates.")
         return
+    if st.session_state.get("year_review") not in years:
+        st.session_state["year_review"] = years[0]
     year = st.selectbox("Year", years, key="year_review")
     yearly = df[df["year"] == year]
     cash = monthly_cashflow(df)
@@ -1769,16 +2595,16 @@ def render_year_tab(df):
     totals = cash_y.sum(numeric_only=True)
     prev_totals = prev_cash.sum(numeric_only=True) if not prev_cash.empty else None
     rate = safe_ratio(totals["saved"] - totals["savings_debit"], totals["income"])
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("💰 Income", pkr_short(totals["income"]), border=True,
+    k1, k2, k3, k4 = kpi_columns(4)
+    k1.metric("Income", pkr_short(totals["income"]), border=True, height="stretch",
               delta=delta_pkr(totals["income"], prev_totals["income"] if prev_totals is not None else None,
                               f" vs {year - 1}"))
-    k2.metric("🛒 Living costs", pkr_short(totals["living"]), border=True, delta_color="inverse",
+    k2.metric("Living costs", pkr_short(totals["living"]), border=True, height="stretch", delta_color="inverse",
               delta=delta_pkr(totals["living"], prev_totals["living"] if prev_totals is not None else None,
                               f" vs {year - 1}"))
-    k3.metric("🏦 Saved + invested", pkr_short(totals["saved"] - totals["savings_debit"] + totals["invested"]),
-              border=True)
-    k4.metric("📈 Savings rate", f"{rate * 100:.1f}%", border=True)
+    k3.metric("Saved + invested", pkr_short(totals["saved"] - totals["savings_debit"] + totals["invested"]),
+              border=True, height="stretch")
+    k4.metric("Savings rate", f"{rate * 100:.1f}%", border=True, height="stretch")
 
     labels = [p.strftime("%b") for p in cash_y.index]
     fig = go.Figure()
@@ -1803,40 +2629,43 @@ def render_year_tab(df):
     with c2:
         inc = yearly[yearly["type"] == "Income"].groupby("category")["amount"].sum()
         if not inc.empty:
-            fig = go.Figure(go.Pie(labels=inc.index, values=inc.values, hole=0.55))
+            fig = go.Figure(go.Pie(labels=inc.index, values=inc.values, hole=0.6,
+                                   marker_colors=SERIES_COLORS[:len(inc)]))
             fig.update_layout(title="Income sources")
             show_chart(fig, "yr_inc", height=max(280, 30 * len(exp)) if not exp.empty else 300,
                        unified=False)
 
-    salary_income = yearly[(yearly["type"] == "Income") & (yearly["category"] == "Salary")]["amount"].sum()
-    if salary_income > 0:
+    base_income = split_base_amount(yearly, ctx.split_base)
+    if base_income > 0:
         annual_actuals = compute_bucket_actuals(yearly)
-        st.subheader("🎯 Annual allocation check")
-        alloc_cols = st.columns(len(BUDGET_ALLOCATIONS))
-        for i, (name, pct) in enumerate(BUDGET_ALLOCATIONS.items()):
-            target = salary_income * pct
-            actual = _to_float(annual_actuals.get(name, 0.0))
+        st.subheader("Income split over the year")
+        alloc_cols = st.columns(len(ctx.allocations))
+        for col, (name, pct) in zip(alloc_cols, ctx.allocations.items()):
+            target = base_income * pct
+            actual = _to_float(annual_actuals[name])
             ratio = safe_ratio(actual, target)
-            with alloc_cols[i]:
-                st.metric(f"{BUCKET_EMOJIS.get(name, '🎯')} {name}", f"{ratio * 100:.0f}%",
-                          delta="Over" if ratio > 1.0 else "OK",
-                          delta_color="inverse" if ratio > 1.0 else "normal")
-                st.progress(min(ratio, 1.0))
-                st.caption(f"PKR {actual:,.0f} / {target:,.0f}")
+            over = ratio > 1 and name not in SAVING_BUCKETS
+            with col:
+                st.metric(name, f"{ratio * 100:.0f}%",
+                          delta="Over" if over else "Reached" if ratio >= 1 else "Within target"
+                          if name not in SAVING_BUCKETS else "Below target",
+                          delta_color="red" if over else "off", delta_arrow="off")
+                st.progress(min(max(ratio, 0.0), 1.0))
+                st.caption(f"PKR {actual:,.0f} of {target:,.0f}")
 
     yoy = yoy_comparison(df.assign(date=df["dt"]), int(year), type_filter="Expense")
-    st.subheader(f"🪞 Year over year (vs {year - 1}, same months)")
+    st.subheader(f"Year over year (vs {year - 1}, same months)")
     if yoy["months"]:
         c1, c2, c3 = st.columns(3)
         c1.metric(f"{year} expenses", pkr_short(yoy["current"]))
         c2.metric(f"{year - 1} expenses", pkr_short(yoy["previous"]))
         pct = yoy["pct_change"]
         c3.metric("Change", "—" if pct is None else f"{pct * 100:+.1f}%",
-                  delta=f"{len(yoy['months'])} months compared", delta_color="off")
+                  delta=f"{len(yoy['months'])} month(s) compared", delta_color="off", delta_arrow="off")
     else:
         st.caption("Not enough overlapping months with last year yet.")
 
-    st.subheader("📋 Monthly table")
+    st.subheader("Monthly table")
     table = cash_y.copy()
     table.index = [p.strftime("%B") for p in table.index]
     table = table.rename(columns={"income": "Income", "expense": "All expenses", "living": "Living costs",
@@ -1845,6 +2674,28 @@ def render_year_tab(df):
     st.dataframe(table, column_config={**pkr_columns("Income", "All expenses", "Living costs", "Saved",
                                                      "Invested", "Savings debits", "Net"),
                                        "Savings rate": st.column_config.NumberColumn(format="percent")})
+
+
+PAGES = {
+    "Overview": render_overview,
+    "Budget": render_budget,
+    "Subscriptions": render_subscriptions,
+    "Goals": render_goals,
+    "Analysis": render_analysis,
+    "Transactions": render_transactions,
+    "Year": render_year,
+}
+
+# Only the open page is drawn, and Streamlit forgets widgets that aren't drawn.
+# Re-assigning these keeps filters and inputs when moving between pages.
+KEPT_WIDGETS = ("global_period", "analysis_view", "year_review", "tx_types", "tx_cats", "tx_query", "tx_sort",
+                "salary_", "rollover_mode_", "net_worth_")
+
+
+def keep_widget_values():
+    for key in list(st.session_state):
+        if str(key).startswith(KEPT_WIDGETS):
+            st.session_state[key] = st.session_state[key]
 
 
 def main():
@@ -1859,36 +2710,44 @@ def main():
         login_page(auth)
         return
 
-    notion_service = NotionService()
-    with st.spinner("Loading transactions…"):
-        df = prepare_frame(notion_service.get_transactions())
+    keep_widget_values()
+    if message := st.session_state.pop("flash", None):
+        st.toast(message, icon="✅")
 
-    head, picker_col, refresh_col, logout_col = st.columns([4, 2, 1, 1], vertical_alignment="bottom")
-    head.title(f"💰 Hi {st.session_state.get('name')}")
+    service = NotionService()
+    with st.spinner("Loading transactions…"):
+        rows = service.get_transactions()
+    if rows is None:
+        # Carrying on with no data would show zeros and could save duplicate settings.
+        if st.button("Try again"):
+            st.rerun()
+        return
+    transactions, settings = separate_settings(rows)
+    df = prepare_frame(transactions)
+    goals = [g for g in settings[GOAL_TYPE] if g.get("name") and g.get("tag")]
+
+    head, picker_col, add_col, menu_col = st.columns([4, 2, 2, 1], vertical_alignment="center")
+    head.title(f"Hi {st.session_state.get('name')}")
     with picker_col:
         period = render_period_picker(df)
-    if refresh_col.button("🔄 Refresh", width="stretch"):
-        st.cache_data.clear()
-        st.rerun()
-    if logout_col.button("🚪 Logout", width="stretch"):
-        auth.logout()
-        st.rerun()
+    if add_col.button("Add transaction", type="primary", icon=":material/add:", width="stretch", key="open_add"):
+        add_transaction_dialog(service, goals)
+    with menu_col.popover("More", width="stretch"):
+        if st.button("Refresh data", width="stretch"):
+            st.cache_data.clear()
+            st.rerun()
+        if st.button("Log out", width="stretch"):
+            auth.logout()
+            st.rerun()
 
-    tabs = st.tabs(["➕ Add", "🏠 Overview", "🔬 Analysis", "🎯 Budget", "🧾 Transactions", "📅 Year in Review"])
+    page = st.radio("Page", list(PAGES), horizontal=True, label_visibility="collapsed", key="page")
 
-    with tabs[0]:
-        render_add_transaction_tab(notion_service)
-
-    with tabs[1]:
-        render_overview_tab(df, period)
-    with tabs[2]:
-        render_analysis_tab(df, period)
-    with tabs[3]:
-        render_budget_tab(df, period)
-    with tabs[4]:
-        render_transactions_tab(df, notion_service)
-    with tabs[5]:
-        render_year_tab(df)
+    today = pkt_now().date()
+    split = read_split(settings[SPLIT_TYPE])
+    PAGES[page](Context(
+        df=df, period=period, today=today, service=service,
+        commitments=build_commitments(df, settings[SUBSCRIPTION_TYPE], today=today), goals=goals,
+        allocations=split["allocations"], split_base=split["base"], split_page_id=split["page_id"]))
 
 
 if __name__ == "__main__":
